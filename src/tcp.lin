@@ -1,0 +1,263 @@
+//! RFC 9293 simplified zero-GC TCP connection state machine and fixed-capacity ring buffers.
+@file:NoGC
+
+/// Fixed capacity of each TCP connection's RX and TX byte rings (4 KiB).
+pub const TCP_BUF_CAP: I64 = 4096
+
+/// Maximum number of concurrent TCP connection slots in a `NetStack`.
+pub const MAX_TCP_CONNS: I64 = 8
+
+/// Default TCP Maximum Segment Size (Ethernet MTU 1500 - 20B IPv4 - 20B TCP).
+pub const DEFAULT_TCP_MSS: U16 = 1460u16
+
+/// Initial retransmission timeout in milliseconds.
+pub const TCP_INITIAL_RTO_MS: U64 = 200u64
+
+/// Maximum exponential-backoff retransmission timeout in milliseconds.
+pub const TCP_MAX_RTO_MS: U64 = 6400u64
+
+/// Maximum retransmission attempts before aborting a connection.
+pub const TCP_MAX_RETRIES: U8 = 10u8
+
+/// TIME_WAIT duration in milliseconds (shortened for deterministic bare-metal / embedded operation).
+pub const TCP_TIME_WAIT_MS: U64 = 1000u64
+
+/// RFC 9293 TCP connection states.
+pub enum TcpState {
+	Closed
+	Listen
+	SynSent
+	SynRcvd
+	Established
+	FinWait1
+	FinWait2
+	CloseWait
+	Closing
+	LastAck
+	TimeWait
+}
+
+def TcpState: Eq, ToString {
+	pub fun Eq(self, other: TcpState) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.Closed => 0u8
+			.Listen => 1u8
+			.SynSent => 2u8
+			.SynRcvd => 3u8
+			.Established => 4u8
+			.FinWait1 => 5u8
+			.FinWait2 => 6u8
+			.CloseWait => 7u8
+			.Closing => 8u8
+			.LastAck => 9u8
+			.TimeWait => 10u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Closed => "CLOSED"
+			.Listen => "LISTEN"
+			.SynSent => "SYN_SENT"
+			.SynRcvd => "SYN_RCVD"
+			.Established => "ESTABLISHED"
+			.FinWait1 => "FIN_WAIT_1"
+			.FinWait2 => "FIN_WAIT_2"
+			.CloseWait => "CLOSE_WAIT"
+			.Closing => "CLOSING"
+			.LastAck => "LAST_ACK"
+			.TimeWait => "TIME_WAIT"
+		}
+	}
+}
+
+/// Fixed-capacity zero-GC TCP Transmission Control Block (TCB).
+pub struct TcpConn {
+	pub inUse: Bool
+	pub state: TcpState
+	pub resetByPeer: Bool
+	pub localPort: U16
+	pub remoteIp: Array[U8, 4]
+	pub remotePort: U16
+	pub iss: U32
+	pub sndUna: U32
+	pub sndNxt: U32
+	pub sndWnd: U16
+	pub irs: U32
+	pub rcvNxt: U32
+	pub rcvWnd: U16
+	pub mss: U16
+	pub txBuf: Array[U8, 4096]
+	pub txHead: I64
+	pub txLen: I64
+	pub txSentLen: I64
+	pub rxBuf: Array[U8, 4096]
+	pub rxHead: I64
+	pub rxLen: I64
+	pub finQueued: Bool
+	pub finSent: Bool
+	pub finSeq: U32
+	pub rtoMs: U64
+	pub rtoDeadlineMs: U64
+	pub timerActive: Bool
+	pub retries: U8
+	pub timeWaitDeadlineMs: U64
+	pub retransmitCount: I64
+}
+
+def TcpConn {
+	pub fun Empty() -> TcpConn {
+		TcpConn{
+			inUse: false
+			state: .Closed
+			resetByPeer: false
+			localPort: 0u16
+			remoteIp: Array.Zero()
+			remotePort: 0u16
+			iss: 0u32
+			sndUna: 0u32
+			sndNxt: 0u32
+			sndWnd: 0u16
+			irs: 0u32
+			rcvNxt: 0u32
+			rcvWnd: TCP_BUF_CAP as U16
+			mss: DEFAULT_TCP_MSS
+			txBuf: Array.Zero()
+			txHead: 0
+			txLen: 0
+			txSentLen: 0
+			rxBuf: Array.Zero()
+			rxHead: 0
+			rxLen: 0
+			finQueued: false
+			finSent: false
+			finSeq: 0u32
+			rtoMs: TCP_INITIAL_RTO_MS
+			rtoDeadlineMs: 0u64
+			timerActive: false
+			retries: 0u8
+			timeWaitDeadlineMs: 0u64
+			retransmitCount: 0
+		}
+	}
+
+	/// Appends up to free TX ring capacity from `data`, returning bytes queued.
+	pub fun PushTx(var self, data: Slice[U8]) -> I64 {
+		let avail = TCP_BUF_CAP - self.txLen
+		let n = if data.Len() < avail {
+			data.Len()
+		} else {
+			avail
+		}
+		var i: I64 = 0
+		for i < n {
+			let idx = (self.txHead + self.txLen + i) % TCP_BUF_CAP
+			self.txBuf[idx] = data[i]
+			i += 1
+		}
+		self.txLen += n
+		n
+	}
+
+	/// Drops `count` acknowledged bytes from the head of the TX ring.
+	pub fun PopTx(var self, count: I64) {
+		let n = if count > self.txLen {
+			self.txLen
+		} else {
+			count
+		}
+		if n <= 0 {
+			return
+		}
+		self.txHead = (self.txHead + n) % TCP_BUF_CAP
+		self.txLen -= n
+		self.txSentLen -= n
+		if self.txSentLen < 0 {
+			self.txSentLen = 0
+		}
+	}
+
+	/// Copies `len` bytes starting at `offset` from the TX ring into `dst[0..len]`.
+	pub fun PeekTx(self, offset: I64, len: I64, dst: Slice[U8]) -> I64 {
+		if offset < 0 || len <= 0 || offset >= self.txLen {
+			return 0
+		}
+		let rem = self.txLen - offset
+		var n = if len < rem { len } else { rem }
+		if n > dst.Len() {
+			n = dst.Len()
+		}
+		var i: I64 = 0
+		for i < n {
+			let idx = (self.txHead + offset + i) % TCP_BUF_CAP
+			dst[i] = self.txBuf[idx]
+			i += 1
+		}
+		n
+	}
+
+	/// Appends up to free RX ring capacity from `data`, returning bytes stored.
+	pub fun PushRx(var self, data: Slice[U8]) -> I64 {
+		let avail = TCP_BUF_CAP - self.rxLen
+		let n = if data.Len() < avail {
+			data.Len()
+		} else {
+			avail
+		}
+		var i: I64 = 0
+		for i < n {
+			let idx = (self.rxHead + self.rxLen + i) % TCP_BUF_CAP
+			self.rxBuf[idx] = data[i]
+			i += 1
+		}
+		self.rxLen += n
+		self.rcvWnd = (TCP_BUF_CAP - self.rxLen) as U16
+		n
+	}
+
+	/// Pops up to `dst.Len()` bytes from the RX ring into `dst`, returning bytes read.
+	pub fun PopRx(var self, dst: Slice[U8]) -> I64 {
+		let n = if dst.Len() < self.rxLen {
+			dst.Len()
+		} else {
+			self.rxLen
+		}
+		var i: I64 = 0
+		for i < n {
+			let idx = (self.rxHead + i) % TCP_BUF_CAP
+			dst[i] = self.rxBuf[idx]
+			i += 1
+		}
+		self.rxHead = (self.rxHead + n) % TCP_BUF_CAP
+		self.rxLen -= n
+		self.rcvWnd = (TCP_BUF_CAP - self.rxLen) as U16
+		n
+	}
+
+	/// Arms the retransmission timer if not already running.
+	pub fun ArmTimer(var self, nowMs: U64) {
+		if !self.timerActive {
+			self.timerActive = true
+			self.rtoDeadlineMs = nowMs + self.rtoMs
+		}
+	}
+
+	/// Resets and arms the retransmission timer after forward ACK progress.
+	pub fun ResetTimer(var self, nowMs: U64) {
+		self.rtoMs = TCP_INITIAL_RTO_MS
+		self.retries = 0u8
+		self.timerActive = true
+		self.rtoDeadlineMs = nowMs + self.rtoMs
+	}
+
+	/// Stops the retransmission timer.
+	pub fun StopTimer(var self) {
+		self.timerActive = false
+		self.retries = 0u8
+		self.rtoMs = TCP_INITIAL_RTO_MS
+	}
+}

@@ -1,0 +1,283 @@
+//! Shared `NetDevice` DIP trait (consumed by bare-metal OS drivers such as `lin-os`)
+//! and deterministic zero-GC `LoopbackNetDevice` with packet drop, reorder, and corruption injection.
+@file:NoGC
+
+/// Default Ethernet payload MTU in bytes.
+pub const DEFAULT_MTU: I64 = 1500
+
+/// Maximum raw L2 frame size handled by the fixed-capacity loopback queues.
+pub const MAX_FRAME_LEN: I64 = 1600
+
+/// Fixed number of frames buffered per direction in `LoopbackNetDevice`.
+pub const LOOPBACK_QUEUE_CAP: I64 = 16
+
+/// Shared bare-metal L2 network device DIP contract.
+pub trait NetDevice {
+	pub fun Mtu(self) -> I64
+	pub fun MacAddr(self) -> Array[U8, 6]
+	pub fun RecvFrame(var self, dst: Slice[U8]) -> I64
+	pub fun SendFrame(var self, frame: Slice[U8]) -> Bool
+}
+
+struct QueuedFrame {
+	len: I64
+	data: Array[U8, 1600]
+}
+
+def QueuedFrame {
+	fun Empty() -> QueuedFrame {
+		QueuedFrame{ len: 0; data: Array.Zero() }
+	}
+}
+
+/// Fixed-capacity zero-GC ring buffer of raw Ethernet frames with fault-injection controls.
+pub struct FrameQueue {
+	slots: Array[QueuedFrame, 16]
+	head: I64
+	count: I64
+	dropNext: I64
+	dropEveryNth: I64
+	txSeen: I64
+	swapNextTwo: Bool
+	corruptOffset: I64
+	corruptMask: U8
+	droppedCount: I64
+	reorderedCount: I64
+}
+
+def FrameQueue {
+	pub fun New() -> FrameQueue {
+		FrameQueue{
+			slots: Array.Zero()
+			head: 0
+			count: 0
+			dropNext: 0
+			dropEveryNth: 0
+			txSeen: 0
+			swapNextTwo: false
+			corruptOffset: -1
+			corruptMask: 0u8
+			droppedCount: 0
+			reorderedCount: 0
+		}
+	}
+
+	pub fun Len(self) -> I64 {
+		self.count
+	}
+
+	/// Enqueues a frame applying configured drop / corruption / reorder rules.
+	pub fun PushWithFaults(var self, frame: Slice[U8]) -> Bool {
+		let n = frame.Len()
+		if n <= 0 || n > MAX_FRAME_LEN {
+			return false
+		}
+		self.txSeen += 1
+		if self.dropNext > 0 {
+			self.dropNext -= 1
+			self.droppedCount += 1
+			return true
+		}
+		if self.dropEveryNth > 0 && self.txSeen % self.dropEveryNth == 0 {
+			self.droppedCount += 1
+			return true
+		}
+		if self.count >= LOOPBACK_QUEUE_CAP {
+			self.droppedCount += 1
+			return false
+		}
+		let tail = (self.head + self.count) % LOOPBACK_QUEUE_CAP
+		var qf = QueuedFrame.Empty()
+		qf.len = n
+		var i: I64 = 0
+		for i < n {
+			qf.data[i] = frame[i]
+			i += 1
+		}
+		if self.corruptOffset >= 0 && self.corruptOffset < n {
+			qf.data[self.corruptOffset] = qf.data[self.corruptOffset] ^ self.corruptMask
+			self.corruptOffset = -1
+			self.corruptMask = 0u8
+		}
+		self.slots[tail] = qf
+		self.count += 1
+
+		// If reorder injection is armed and we have at least 2 queued frames, swap the newest two.
+		if self.swapNextTwo && self.count >= 2 {
+			let prevIdx = (self.head + self.count - 2) % LOOPBACK_QUEUE_CAP
+			let lastIdx = (self.head + self.count - 1) % LOOPBACK_QUEUE_CAP
+			let tmp = self.slots[prevIdx]
+			self.slots[prevIdx] = self.slots[lastIdx]
+			self.slots[lastIdx] = tmp
+			self.swapNextTwo = false
+			self.reorderedCount += 1
+		}
+		true
+	}
+
+	/// Enqueues a raw frame directly without fault injection (used for RX delivery).
+	pub fun PushRaw(var self, frame: Slice[U8]) -> Bool {
+		let n = frame.Len()
+		if n <= 0 || n > MAX_FRAME_LEN || self.count >= LOOPBACK_QUEUE_CAP {
+			return false
+		}
+		let tail = (self.head + self.count) % LOOPBACK_QUEUE_CAP
+		var qf = QueuedFrame.Empty()
+		qf.len = n
+		var i: I64 = 0
+		for i < n {
+			qf.data[i] = frame[i]
+			i += 1
+		}
+		self.slots[tail] = qf
+		self.count += 1
+		true
+	}
+
+	/// Pops the oldest frame into `dst`, returning frame length (`0` if queue empty, `-1` if `dst` too small).
+	pub fun PopInto(var self, dst: Slice[U8]) -> I64 {
+		if self.count == 0 {
+			return 0
+		}
+		let qf = self.slots[self.head]
+		if dst.Len() < qf.len {
+			return -1
+		}
+		var i: I64 = 0
+		for i < qf.len {
+			dst[i] = qf.data[i]
+			i += 1
+		}
+		self.head = (self.head + 1) % LOOPBACK_QUEUE_CAP
+		self.count -= 1
+		qf.len
+	}
+}
+
+/// Deterministic zero-GC in-memory `NetDevice` with TX/RX frame rings and packet loss/reorder injection.
+pub struct LoopbackNetDevice {
+	mtu: I64
+	mac: Array[U8, 6]
+	rx: FrameQueue
+	tx: FrameQueue
+}
+
+def LoopbackNetDevice {
+	/// Creates a `LoopbackNetDevice` with the specified `mac` and `mtu`.
+	pub fun New(mac: Array[U8, 6], mtu: I64) -> LoopbackNetDevice {
+		let clampedMtu = if mtu < 68 {
+			68
+		} else if mtu > DEFAULT_MTU {
+			DEFAULT_MTU
+		} else {
+			mtu
+		}
+		LoopbackNetDevice{
+			mtu: clampedMtu
+			mac: mac
+			rx: FrameQueue.New()
+			tx: FrameQueue.New()
+		}
+	}
+
+	/// Drops the next `n` transmitted frames silently to simulate packet loss.
+	pub fun DropNextN(var self, n: I64) {
+		self.tx.dropNext = if n < 0 { 0 } else { n }
+	}
+
+	/// Drops every `n`-th transmitted frame (`0` disables periodic drops).
+	pub fun DropEveryNth(var self, n: I64) {
+		self.tx.dropEveryNth = if n < 0 { 0 } else { n }
+	}
+
+	/// Swaps the order of the next two queued transmitted frames to simulate network reordering.
+	pub fun ReorderNextTwo(var self) {
+		self.tx.swapNextTwo = true
+	}
+
+	/// XOR-corrupts byte `offset` of the next transmitted frame by `xorMask`.
+	pub fun CorruptNextByte(var self, offset: I64, xorMask: U8) {
+		self.tx.corruptOffset = offset
+		self.tx.corruptMask = xorMask
+	}
+
+	/// Clears all active fault injectors.
+	pub fun ClearFaults(var self) {
+		self.tx.dropNext = 0
+		self.tx.dropEveryNth = 0
+		self.tx.swapNextTwo = false
+		self.tx.corruptOffset = -1
+		self.tx.corruptMask = 0u8
+	}
+
+	/// Directly injects a raw Ethernet frame into this device's RX ring (useful for malformed frame tests).
+	pub fun InjectRxFrame(var self, frame: Slice[U8]) -> Bool {
+		self.rx.PushRaw(frame)
+	}
+
+	/// Number of frames waiting in the TX ring.
+	pub fun TxPending(self) -> I64 {
+		self.tx.Len()
+	}
+
+	/// Number of frames waiting in the RX ring.
+	pub fun RxPending(self) -> I64 {
+		self.rx.Len()
+	}
+
+	/// Total transmitted frames dropped by fault injection or queue overflow.
+	pub fun DroppedTxCount(self) -> I64 {
+		self.tx.droppedCount
+	}
+
+	/// Total transmitted frame pairs reordered by fault injection.
+	pub fun ReorderedTxCount(self) -> I64 {
+		self.tx.reorderedCount
+	}
+}
+
+def LoopbackNetDevice: NetDevice {
+	pub fun Mtu(self) -> I64 {
+		self.mtu
+	}
+
+	pub fun MacAddr(self) -> Array[U8, 6] {
+		self.mac
+	}
+
+	pub fun RecvFrame(var self, dst: Slice[U8]) -> I64 {
+		self.rx.PopInto(dst)
+	}
+
+	pub fun SendFrame(var self, frame: Slice[U8]) -> Bool {
+		self.tx.PushWithFaults(frame)
+	}
+}
+
+/// Transfers all queued TX frames from `a` into `b.rx` and from `b` into `a.rx`.
+/// Returns total frames delivered across both directions.
+pub fun TransferLoopback(var a: LoopbackNetDevice, var b: LoopbackNetDevice) -> I64 {
+	var moved: I64 = 0
+	let scratch: Array[U8, 1600] = Array.Zero()
+	for a.tx.Len() > 0 {
+		let n = a.tx.PopInto(scratch.AsSlice())
+		if n > 0 {
+			if b.rx.PushRaw(scratch.AsSlice()[0..n]) {
+				moved += 1
+			}
+		} else {
+			break
+		}
+	}
+	for b.tx.Len() > 0 {
+		let n = b.tx.PopInto(scratch.AsSlice())
+		if n > 0 {
+			if a.rx.PushRaw(scratch.AsSlice()[0..n]) {
+				moved += 1
+			}
+		} else {
+			break
+		}
+	}
+	moved
+}

@@ -1,0 +1,555 @@
+@file:When(BuildTarget.IS_TEST)
+
+import net_pkt
+import std.testing
+
+fun MakeZeroBuf(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+fun MakeTestPayload(n: I64, seed: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var s = seed * 1664525u32 + 1013904223u32
+	var i: I64 = 0
+	for i < n {
+		s = s * 1664525u32 + 1013904223u32
+		out.Push(((s >> 16u32) & 0xFFu32) as U8)
+		i += 1
+	}
+	out
+}
+
+fun SliceEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun PumpBoth(
+	var sA: NetStack,
+	var dA: LoopbackNetDevice,
+	var sB: NetStack,
+	var dB: LoopbackNetDevice,
+	nowMs: U64,
+	rounds: I64,
+) {
+	var r: I64 = 0
+	for r < rounds {
+		_ = TransferLoopback(var dA, var dB)
+		_ = sA.Poll(var dA, nowMs)
+		_ = sB.Poll(var dB, nowMs)
+		r += 1
+	}
+}
+
+@Test
+fun TestEndToEndArpIcmpUdpTcpLossReorderAndClose(t: ^testing.Test) {
+	let macA = MakeMac(0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8)
+	let macB = MakeMac(0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8)
+	let ipA = MakeIpv4(10u8, 0u8, 0u8, 1u8)
+	let ipB = MakeIpv4(10u8, 0u8, 0u8, 2u8)
+	let mask = MakeIpv4(255u8, 255u8, 255u8, 0u8)
+	let gw = MakeIpv4(10u8, 0u8, 0u8, 254u8)
+
+	var cfgA = NetConfig.New(macA, ipA, mask, gw)
+	var cfgB = NetConfig.New(macB, ipB, mask, gw)
+	cfgA.arpTtlMs = 10_000u64
+	cfgB.arpTtlMs = 10_000u64
+	cfgA.ipv6 = MakeIpv6(0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)
+	cfgB.ipv6 = MakeIpv6(0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 2u16)
+
+	var stackA = NetStack.New(cfgA)
+	var stackB = NetStack.New(cfgB)
+	var devA = LoopbackNetDevice.New(macA, DEFAULT_MTU)
+	var devB = LoopbackNetDevice.New(macB, DEFAULT_MTU)
+
+	var nowMs: U64 = 100u64
+
+	// 1. ARP Resolution (A resolves B)
+	t.Assert(stackA.ResolveArp(ipB, nowMs) == .None)
+	match stackA.SendArpRequest(var devA, ipB) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 3)
+
+	match stackA.ResolveArp(ipB, nowMs) {
+		.Some(m) => t.Assert(MacEq(m, macB))
+		.None => panic "expected ARP cache entry for B"
+	}
+	match stackB.ResolveArp(ipA, nowMs) {
+		.Some(m) => t.Assert(MacEq(m, macA))
+		.None => panic "expected ARP cache entry for A"
+	}
+
+	// 2. ICMPv4 Echo Request -> Reply (Ping)
+	match stackA.SendIcmpEchoRequest(var devA, ipB, 0x1234u16, 7u16, b"ping-bare", nowMs) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 3)
+	match stackA.TakeIcmpEchoReply() {
+		.Some(rep) => {
+			t.Assert(Ipv4Eq(rep.srcIp, ipB))
+			t.Equal(rep.id, 0x1234u16)
+			t.Equal(rep.seq, 7u16)
+			t.Equal(rep.payloadLen, 9)
+		}
+		.None => panic "expected ICMPv4 Echo Reply"
+	}
+
+	// 3. UDP Echo (A -> B -> A)
+	let sockA = match stackA.UdpBind(5000u16) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let sockB = match stackB.UdpBind(7000u16) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let udpMsg = b"hello-udp-bare-metal"
+	let sentUdp = match stackA.UdpSendTo(var devA, sockA, ipB, 7000u16, udpMsg, nowMs) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(sentUdp, udpMsg.Len())
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 2)
+
+	let udpRxBuf = MakeZeroBuf(64)
+	match stackB.UdpRecvFrom(sockB, udpRxBuf.AsSlice()) {
+		.Ok(.Some(info)) => {
+			t.Assert(Ipv4Eq(info.srcIp, ipA))
+			t.Equal(info.srcPort, 5000u16)
+			t.Equal(info.len, udpMsg.Len())
+			t.Assert(SliceEq(udpRxBuf.AsSlice()[0..info.len], udpMsg))
+			// Echo back to A
+			_ = match stackB.UdpSendTo(var devB, sockB, info.srcIp, info.srcPort, udpRxBuf.AsSlice()[0..info.len], nowMs) {
+				.Ok(n) => n
+				.Err(e) => panic e.ToString()
+			}
+		}
+		_ => panic "expected UDP datagram on B"
+	}
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 2)
+	let udpEchoBuf = MakeZeroBuf(64)
+	match stackA.UdpRecvFrom(sockA, udpEchoBuf.AsSlice()) {
+		.Ok(.Some(info)) => {
+			t.Equal(info.srcPort, 7000u16)
+			t.Assert(SliceEq(udpEchoBuf.AsSlice()[0..info.len], udpMsg))
+		}
+		_ => panic "expected UDP echo reply on A"
+	}
+
+	// 4. TCP 3-way handshake with initial SYN dropped once to verify handshake retransmit!
+	let srvConn = match stackB.TcpListen(8080u16) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	devA.DropNextN(1)
+	let cliConn = match stackA.TcpConnect(var devA, ipB, 8080u16, nowMs) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 2)
+	t.Equal(devA.DroppedTxCount(), 1)
+	match stackA.TcpStateOf(cliConn) {
+		.Ok(st) => t.Equal(st, TcpState.SynSent)
+		.Err(e) => panic e.ToString()
+	}
+
+	// Advance clock past RTO (200ms) -> SYN retransmits -> handshake completes!
+	nowMs += 250u64
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 4)
+	match stackA.TcpStateOf(cliConn) {
+		.Ok(st) => t.Equal(st, TcpState.Established)
+		.Err(e) => panic e.ToString()
+	}
+	match stackB.TcpStateOf(srvConn) {
+		.Ok(st) => t.Equal(st, TcpState.Established)
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(stackA.TcpRetransmitCount(cliConn) >= 1)
+
+	// 5. Multi-segment TCP payload transfer (3500 bytes -> 3 segments) with packet reorder & drop!
+	let bigPayload = MakeTestPayload(3500, 0xA1B2C3D4u32)
+	devA.ReorderNextTwo()
+	let queued = match stackA.TcpSend(var devA, cliConn, bigPayload.AsSlice(), nowMs) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(queued, 3500)
+	t.Assert(devA.ReorderedTxCount() >= 1)
+
+	// Also drop one ACK from B to exercise retransmission during data transfer.
+	devB.DropNextN(1)
+
+	let received = List[U8].WithCapacity(3500)
+	let chunkBuf = MakeZeroBuf(1024)
+	var ticks: I64 = 0
+	for received.Len() < 3500 && ticks < 40 {
+		PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 3)
+		let rn = match stackB.TcpRecv(srvConn, chunkBuf.AsSlice()) {
+			.Ok(n) => n
+			.Err(e) => panic e.ToString()
+		}
+		if rn > 0 {
+			received.AppendSlice(chunkBuf.AsSlice()[0..rn])
+		}
+		nowMs += 250u64
+		ticks += 1
+	}
+	t.Equal(received.Len(), 3500)
+	t.Assert(SliceEq(received.AsSlice(), bigPayload.AsSlice()))
+	t.Assert(stackA.TcpRetransmitCount(cliConn) >= 2)
+
+	// 6. Graceful FIN close (A closes -> B sees CloseWait -> B closes -> TimeWait -> Closed)
+	match stackA.TcpClose(var devA, cliConn, nowMs) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 4)
+	match stackA.TcpStateOf(cliConn) {
+		.Ok(st) => t.Equal(st, TcpState.FinWait2)
+		.Err(e) => panic e.ToString()
+	}
+	match stackB.TcpStateOf(srvConn) {
+		.Ok(st) => t.Equal(st, TcpState.CloseWait)
+		.Err(e) => panic e.ToString()
+	}
+
+	match stackB.TcpClose(var devB, srvConn, nowMs) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 4)
+	match stackB.TcpStateOf(srvConn) {
+		.Ok(st) => t.Equal(st, TcpState.Closed)
+		.Err(e) => panic e.ToString()
+	}
+	match stackA.TcpStateOf(cliConn) {
+		.Ok(st) => t.Equal(st, TcpState.TimeWait)
+		.Err(e) => panic e.ToString()
+	}
+
+	// Expire TIME_WAIT and ARP TTL
+	nowMs += TCP_TIME_WAIT_MS + 100u64
+	_ = stackA.Poll(var devA, nowMs)
+	match stackA.TcpStateOf(cliConn) {
+		.Ok(st) => t.Equal(st, TcpState.Closed)
+		.Err(e) => panic e.ToString()
+	}
+
+	nowMs += 20_000u64
+	_ = stackA.Poll(var devA, nowMs)
+	t.Assert(stackA.ResolveArp(ipB, nowMs) == .None)
+	t.Equal(stackA.ArpCacheLen(nowMs), 0)
+}
+
+@Test
+fun TestTcpSeqWraparoundAndRstHandling(t: ^testing.Test) {
+	let macA = MakeMac(0x02u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x01u8)
+	let macB = MakeMac(0x02u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x02u8)
+	let ipA = MakeIpv4(192u8, 168u8, 1u8, 10u8)
+	let ipB = MakeIpv4(192u8, 168u8, 1u8, 20u8)
+	let mask = MakeIpv4(255u8, 255u8, 255u8, 0u8)
+	let gw = MakeIpv4(192u8, 168u8, 1u8, 1u8)
+
+	// Unit-check modular sequence wraparound helpers directly.
+	t.Assert(SeqLt(0xFFFF_FFF0u32, 0x0000_0010u32))
+	t.Assert(SeqGt(0x0000_0010u32, 0xFFFF_FFF0u32))
+	t.Assert(SeqInHalfOpen(0x0000_0000u32, 0xFFFF_FFF0u32, 0x0000_0010u32))
+
+	var stackA = NetStack.New(NetConfig.New(macA, ipA, mask, gw))
+	var stackB = NetStack.New(NetConfig.New(macB, ipB, mask, gw))
+	var devA = LoopbackNetDevice.New(macA, DEFAULT_MTU)
+	var devB = LoopbackNetDevice.New(macB, DEFAULT_MTU)
+	let nowMs: U64 = 1000u64
+
+	stackA.InsertArp(ipB, macB, nowMs)
+	stackB.InsertArp(ipA, macA, nowMs)
+
+	// Position ISS right before 2^32 wraparound!
+	stackA.SetNextInitialSeq(0xFFFF_FFE0u32)
+	stackB.SetNextInitialSeq(0xFFFF_FFF0u32)
+
+	let srvConn = match stackB.TcpListen(9000u16) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let cliConn = match stackA.TcpConnect(var devA, ipB, 9000u16, nowMs) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 4)
+
+	// Send 128 bytes crossing 0xFFFF_FFFF -> 0x0000_0000 boundary!
+	let msg = MakeTestPayload(128, 0x778899AAu32)
+	let wn = match stackA.TcpSend(var devA, cliConn, msg.AsSlice(), nowMs) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(wn, 128)
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 4)
+
+	let rx = MakeZeroBuf(128)
+	let rn = match stackB.TcpRecv(srvConn, rx.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rn, 128)
+	t.Assert(SliceEq(rx.AsSlice(), msg.AsSlice()))
+
+	// Active RST abort from A -> B detects ConnectionReset and transitions to Closed.
+	match stackA.TcpAbort(var devA, cliConn, nowMs) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 3)
+	t.Assert(stackB.TcpResetByPeer(srvConn))
+	match stackB.TcpStateOf(srvConn) {
+		.Ok(st) => t.Equal(st, TcpState.Closed)
+		.Err(e) => panic e.ToString()
+	}
+	match stackB.TcpRecv(srvConn, rx.AsSlice()) {
+		.Ok(_) => panic "expected ConnectionReset"
+		.Err(e) => t.Equal(e.kind, NetErrorKind.ConnectionReset)
+	}
+
+	// Connecting to an unbound closed port triggers automatic RST from B.
+	let badConn = match stackA.TcpConnect(var devA, ipB, 12345u16, nowMs) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 3)
+	t.Assert(stackA.TcpResetByPeer(badConn))
+	match stackA.TcpStateOf(badConn) {
+		.Ok(st) => t.Equal(st, TcpState.Closed)
+		.Err(e) => panic e.ToString()
+	}
+}
+
+@Test
+fun TestIpv6NeighborAndEchoBasics(t: ^testing.Test) {
+	let macA = MakeMac(0x02u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0x01u8)
+	let macB = MakeMac(0x02u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0x02u8)
+	let ip6A = MakeIpv6(0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)
+	let ip6B = MakeIpv6(0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 2u16)
+	let zero4 = MakeIpv4(0u8, 0u8, 0u8, 0u8)
+
+	var cfgA = NetConfig.New(macA, zero4, zero4, zero4)
+	var cfgB = NetConfig.New(macB, zero4, zero4, zero4)
+	cfgA.ipv6 = ip6A
+	cfgB.ipv6 = ip6B
+
+	var stackA = NetStack.New(cfgA)
+	var stackB = NetStack.New(cfgB)
+	var devA = LoopbackNetDevice.New(macA, DEFAULT_MTU)
+	var devB = LoopbackNetDevice.New(macB, DEFAULT_MTU)
+	let nowMs: U64 = 500u64
+
+	// Neighbor Solicitation -> Neighbor Advertisement populates NDP cache.
+	match stackA.SendIcmpv6NeighborSolicit(var devA, BroadcastMac(), ip6B) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 3)
+	match stackA.ResolveNdp(ip6B, nowMs) {
+		.Some(m) => t.Assert(MacEq(m, macB))
+		.None => panic "expected NDP entry for ip6B"
+	}
+
+	// ICMPv6 Echo Request -> Echo Reply.
+	match stackA.SendIcmpv6EchoRequest(var devA, macB, ip6B, 0x4321u16, 3u16, b"ipv6-echo") {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var stackA, var devA, var stackB, var devB, nowMs, 3)
+	match stackA.TakeIcmpv6EchoReply() {
+		.Some(rep) => {
+			t.Assert(Ipv6Eq(rep.srcIp, ip6B))
+			t.Equal(rep.id, 0x4321u16)
+			t.Equal(rep.seq, 3u16)
+			t.Equal(rep.payloadLen, 9)
+		}
+		.None => panic "expected ICMPv6 Echo Reply"
+	}
+}
+
+@Test
+fun TestDhcpv4CodecAndMalformedRejection(t: ^testing.Test) {
+	let mac = MakeMac(0x02u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8)
+	let serverIp = MakeIpv4(192u8, 168u8, 1u8, 1u8)
+	let offeredIp = MakeIpv4(192u8, 168u8, 1u8, 100u8)
+	let mask = MakeIpv4(255u8, 255u8, 255u8, 0u8)
+	let dns = MakeIpv4(1u8, 1u8, 1u8, 1u8)
+	let xid: U32 = 0x55667788u32
+	let buf = MakeZeroBuf(320)
+
+	// 1. Discover
+	let disc = DhcpPacket.Discover(xid, mac)
+	let dLen = match EncodeDhcpv4(disc, buf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let discDec = match DecodeDhcpv4(buf.AsSlice()[0..dLen]) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(discDec.msgType, DhcpMessageType.Discover)
+	t.Equal(discDec.xid, xid)
+	t.Assert(MacEq(discDec.chaddr, mac))
+
+	// 2. Offer
+	let offer = DhcpPacket.Offer(xid, mac, offeredIp, serverIp, mask, serverIp, 3600u32)
+	let oLen = match EncodeDhcpv4(offer, buf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let offerDec = match DecodeDhcpv4(buf.AsSlice()[0..oLen]) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(offerDec.msgType, DhcpMessageType.Offer)
+	t.Assert(Ipv4Eq(offerDec.yiaddr, offeredIp))
+	t.Assert(offerDec.hasLeaseTime)
+	t.Equal(offerDec.leaseTimeSecs, 3600u32)
+
+	// 3. Request
+	let req = DhcpPacket.Request(xid, mac, offeredIp, serverIp)
+	let rLen = match EncodeDhcpv4(req, buf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let reqDec = match DecodeDhcpv4(buf.AsSlice()[0..rLen]) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(reqDec.msgType, DhcpMessageType.Request)
+	t.Assert(reqDec.hasRequestedIp && Ipv4Eq(reqDec.requestedIp, offeredIp))
+	t.Assert(reqDec.hasServerId && Ipv4Eq(reqDec.serverId, serverIp))
+
+	// 4. Ack
+	let ack = DhcpPacket.Ack(xid, mac, offeredIp, serverIp, mask, serverIp, dns, 7200u32)
+	let aLen = match EncodeDhcpv4(ack, buf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	let ackDec = match DecodeDhcpv4(buf.AsSlice()[0..aLen]) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(ackDec.msgType, DhcpMessageType.Ack)
+	t.Assert(ackDec.hasDns && Ipv4Eq(ackDec.dns, dns))
+	t.Equal(ackDec.leaseTimeSecs, 7200u32)
+
+	// 5. Reject truncated packet & corrupted magic cookie & truncated option.
+	match DecodeDhcpv4(buf.AsSlice()[0..100]) {
+		.Ok(_) => panic "expected MalformedPacket for truncated DHCP"
+		.Err(e) => t.Equal(e.kind, NetErrorKind.MalformedPacket)
+	}
+	buf[236] = 0u8
+	match DecodeDhcpv4(buf.AsSlice()[0..aLen]) {
+		.Ok(_) => panic "expected MalformedPacket for bad magic cookie"
+		.Err(e) => t.Equal(e.kind, NetErrorKind.MalformedPacket)
+	}
+
+	// 6. SendDhcpDiscover produces valid wire Ethernet/IPv4/UDP/DHCPv4 frame parseable by net_pkt!
+	var stack = NetStack.New(NetConfig.New(mac, MakeIpv4(0u8, 0u8, 0u8, 0u8), mask, serverIp))
+	var dev = LoopbackNetDevice.New(mac, DEFAULT_MTU)
+	match stack.SendDhcpDiscover(var dev, 0xCAFEBABEu32) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	var peerDev = LoopbackNetDevice.New(BroadcastMac(), DEFAULT_MTU)
+	t.Equal(TransferLoopback(var dev, var peerDev), 1)
+	let raw = MakeZeroBuf(MAX_FRAME_LEN)
+	let fn = peerDev.RecvFrame(raw.AsSlice())
+	t.Assert(fn > 280)
+	let parsed = match net_pkt.ParseEthernetPacket(raw.AsSlice()[0..fn]) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(parsed.l4Kind, net_pkt.L4Kind.Udp)
+	t.Equal(parsed.udp.srcPort, DHCP_CLIENT_PORT)
+	t.Equal(parsed.udp.dstPort, DHCP_SERVER_PORT)
+	let wireDhcp = match DecodeDhcpv4(raw.AsSlice()[parsed.payloadOffset..parsed.payloadOffset + parsed.payloadLen]) {
+		.Ok(p) => p
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(wireDhcp.msgType, DhcpMessageType.Discover)
+	t.Equal(wireDhcp.xid, 0xCAFEBABEu32)
+}
+
+@Test
+fun TestMalformedAndTruncatedFramesNeverPanic(t: ^testing.Test) {
+	let mac = MakeMac(0x02u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8)
+	let ip = MakeIpv4(10u8, 1u8, 1u8, 1u8)
+	let mask = MakeIpv4(255u8, 255u8, 255u8, 0u8)
+	var stack = NetStack.New(NetConfig.New(mac, ip, mask, ip))
+	var dev = LoopbackNetDevice.New(mac, DEFAULT_MTU)
+
+	// 1. Inject truncated frames of every length 1..40 with IPv4 EtherType.
+	var len: I64 = 1
+	for len <= 40 {
+		let f = MakeZeroBuf(len)
+		if len >= 6 {
+			f[0] = mac[0]
+			f[1] = mac[1]
+			f[2] = mac[2]
+			f[3] = mac[3]
+			f[4] = mac[4]
+			f[5] = mac[5]
+		}
+		if len >= 14 {
+			f[12] = 0x08u8
+			f[13] = 0x00u8
+		}
+		if len >= 15 {
+			f[14] = 0x45u8
+		}
+		_ = dev.InjectRxFrame(f.AsSlice())
+		_ = stack.Poll(var dev, 100u64)
+		len += 1
+	}
+	t.Assert(stack.Stats().rxMalformed >= 20)
+
+	// 2. Valid ICMP frame with corrupted IPv4 checksum -> rxBadChecksum increments, no reply emitted.
+	let peerMac = MakeMac(0x02u8, 0x99u8, 0x99u8, 0x99u8, 0x99u8, 0x99u8)
+	let peerIp = MakeIpv4(10u8, 1u8, 1u8, 2u8)
+	var peer = NetStack.New(NetConfig.New(peerMac, peerIp, mask, ip))
+	var peerDev = LoopbackNetDevice.New(peerMac, DEFAULT_MTU)
+	peer.InsertArp(ip, mac, 100u64)
+	peerDev.CorruptNextByte(24, 0xFFu8)
+	match peer.SendIcmpEchoRequest(var peerDev, ip, 1u16, 1u16, b"bad-csum", 100u64) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	_ = TransferLoopback(var peerDev, var dev)
+	_ = stack.Poll(var dev, 100u64)
+	t.Assert(stack.Stats().rxBadChecksum >= 1)
+	t.Equal(dev.TxPending(), 0)
+}
+
+@Test
+fun TestHostedBytesUtilities(t: ^testing.Test) {
+	let mac = MakeMac(0x02u8, 0xABu8, 0xCDu8, 0x00u8, 0x12u8, 0xEFu8)
+	t.Equal(FormatMacHex(mac), "02:ab:cd:00:12:ef")
+	t.Equal(EncodeFrameHex(b"\xDE\xAD\xBE\xEF"), "deadbeef")
+	let cloned = CloneFrameBytes(b"abc")
+	t.Equal(cloned.Len(), 3)
+	t.Equal(cloned[0], b'a')
+}

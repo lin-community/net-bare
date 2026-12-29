@@ -1,0 +1,306 @@
+//! Structured error types, address utilities, and RFC 9293 32-bit wraparound sequence
+//! arithmetic for `net-bare`.
+@file:NoGC
+
+import net_pkt
+
+/// Categorized error kinds for bare-metal network stack operations.
+pub enum NetErrorKind {
+	InvalidInput
+	BufferTooSmall
+	MalformedPacket
+	InvalidChecksum
+	WouldBlock
+	AddrInUse
+	NotConnected
+	ConnectionReset
+	Closed
+	NoResources
+	ArpUnresolved
+	SendFailed
+	InvalidState
+}
+
+def NetErrorKind: Eq, ToString {
+	pub fun Eq(self, other: NetErrorKind) -> Bool {
+		match self {
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.BufferTooSmall => match other {
+				.BufferTooSmall => true
+				_ => false
+			}
+			.MalformedPacket => match other {
+				.MalformedPacket => true
+				_ => false
+			}
+			.InvalidChecksum => match other {
+				.InvalidChecksum => true
+				_ => false
+			}
+			.WouldBlock => match other {
+				.WouldBlock => true
+				_ => false
+			}
+			.AddrInUse => match other {
+				.AddrInUse => true
+				_ => false
+			}
+			.NotConnected => match other {
+				.NotConnected => true
+				_ => false
+			}
+			.ConnectionReset => match other {
+				.ConnectionReset => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+			.NoResources => match other {
+				.NoResources => true
+				_ => false
+			}
+			.ArpUnresolved => match other {
+				.ArpUnresolved => true
+				_ => false
+			}
+			.SendFailed => match other {
+				.SendFailed => true
+				_ => false
+			}
+			.InvalidState => match other {
+				.InvalidState => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.BufferTooSmall => "buffer_too_small"
+			.MalformedPacket => "malformed_packet"
+			.InvalidChecksum => "invalid_checksum"
+			.WouldBlock => "would_block"
+			.AddrInUse => "addr_in_use"
+			.NotConnected => "not_connected"
+			.ConnectionReset => "connection_reset"
+			.Closed => "closed"
+			.NoResources => "no_resources"
+			.ArpUnresolved => "arp_unresolved"
+			.SendFailed => "send_failed"
+			.InvalidState => "invalid_state"
+		}
+	}
+}
+
+/// Structured error returned by `net-bare` operations.
+pub struct NetError {
+	pub kind: NetErrorKind
+	pub message: String
+}
+
+def NetError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+/// Constructs a `NetError` with the given kind and diagnostic message.
+@Inline
+pub fun NewNetError(kind: NetErrorKind, message: String) -> NetError {
+	NetError{ kind: kind; message: message }
+}
+
+/// Maps a `net_pkt.PktError` into a `NetError`.
+pub fun MapPktError(err: net_pkt.PktError) -> NetError {
+	match err.kind {
+		.BufferTooSmall => NewNetError(.BufferTooSmall, err.message)
+		.InvalidChecksum => NewNetError(.InvalidChecksum, err.message)
+		_ => NewNetError(.MalformedPacket, err.message)
+	}
+}
+
+/// Overflow-safe bounds check verifying `[off .. off + need)` fits inside `[0 .. totalLen)`.
+@Inline
+pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
+	if off < 0 || need < 0 || totalLen < off {
+		return false
+	}
+	totalLen - off >= need
+}
+
+/// Reads a big-endian `U16` at `off`.
+@Inline
+pub fun GetU16Be(buf: Slice[U8], off: I64) -> U16 {
+	((buf[off] as U16) << 8u16) | (buf[off + 1] as U16)
+}
+
+/// Reads a big-endian `U32` at `off`.
+@Inline
+pub fun GetU32Be(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
+		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
+}
+
+/// Writes a big-endian `U16` at `off`.
+@Inline
+pub fun PutU16Be(dst: Slice[U8], off: I64, v: U16) {
+	dst[off] = ((v >> 8u16) & 0xFFu16) as U8
+	dst[off + 1] = (v & 0xFFu16) as U8
+}
+
+/// Writes a big-endian `U32` at `off`.
+@Inline
+pub fun PutU32Be(dst: Slice[U8], off: I64, v: U32) {
+	dst[off] = ((v >> 24u32) & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 3] = (v & 0xFFu32) as U8
+}
+
+/// Copies `n` bytes from `src[srcOff..srcOff+n]` into `dst[dstOff..dstOff+n]`.
+pub fun CopySlice(dst: Slice[U8], dstOff: I64, src: Slice[U8], srcOff: I64, n: I64) -> Unit ! NetError {
+	if n == 0 {
+		return .Ok(.())
+	}
+	if !HasBytes(dst.Len(), dstOff, n) || !HasBytes(src.Len(), srcOff, n) {
+		return .Err(NewNetError(.BufferTooSmall, "net-bare: slice copy out of bounds"))
+	}
+	var i: I64 = 0
+	for i < n {
+		dst[dstOff + i] = src[srcOff + i]
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Constructs a 6-byte Ethernet MAC address.
+pub fun MakeMac(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8, b5: U8) -> Array[U8, 6] {
+	var out: Array[U8, 6] = Array.Zero()
+	out[0] = b0
+	out[1] = b1
+	out[2] = b2
+	out[3] = b3
+	out[4] = b4
+	out[5] = b5
+	out
+}
+
+/// Returns the Ethernet broadcast MAC address (`ff:ff:ff:ff:ff:ff`).
+pub fun BroadcastMac() -> Array[U8, 6] {
+	MakeMac(0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8)
+}
+
+/// Constructs a 4-byte IPv4 address.
+pub fun MakeIpv4(a: U8, b: U8, c: U8, d: U8) -> Array[U8, 4] {
+	var out: Array[U8, 4] = Array.Zero()
+	out[0] = a
+	out[1] = b
+	out[2] = c
+	out[3] = d
+	out
+}
+
+/// Returns the IPv4 limited broadcast address (`255.255.255.255`).
+pub fun BroadcastIpv4() -> Array[U8, 4] {
+	MakeIpv4(255u8, 255u8, 255u8, 255u8)
+}
+
+/// Constructs a 16-byte IPv6 address from eight 16-bit big-endian segments.
+pub fun MakeIpv6(s0: U16, s1: U16, s2: U16, s3: U16, s4: U16, s5: U16, s6: U16, s7: U16) -> Array[U8, 16] {
+	var out: Array[U8, 16] = Array.Zero()
+	out[0] = (s0 >> 8u16) as U8
+	out[1] = (s0 & 0xFFu16) as U8
+	out[2] = (s1 >> 8u16) as U8
+	out[3] = (s1 & 0xFFu16) as U8
+	out[4] = (s2 >> 8u16) as U8
+	out[5] = (s2 & 0xFFu16) as U8
+	out[6] = (s3 >> 8u16) as U8
+	out[7] = (s3 & 0xFFu16) as U8
+	out[8] = (s4 >> 8u16) as U8
+	out[9] = (s4 & 0xFFu16) as U8
+	out[10] = (s5 >> 8u16) as U8
+	out[11] = (s5 & 0xFFu16) as U8
+	out[12] = (s6 >> 8u16) as U8
+	out[13] = (s6 & 0xFFu16) as U8
+	out[14] = (s7 >> 8u16) as U8
+	out[15] = (s7 & 0xFFu16) as U8
+	out
+}
+
+/// Returns `true` if two 6-byte MAC addresses are equal.
+@Inline
+pub fun MacEq(a: Array[U8, 6], b: Array[U8, 6]) -> Bool {
+	a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4] && a[5] == b[5]
+}
+
+/// Returns `true` if `m` is the broadcast MAC (`ff:ff:ff:ff:ff:ff`).
+@Inline
+pub fun IsBroadcastMac(m: Array[U8, 6]) -> Bool {
+	m[0] == 0xFFu8 && m[1] == 0xFFu8 && m[2] == 0xFFu8 && m[3] == 0xFFu8 && m[4] == 0xFFu8 && m[5] == 0xFFu8
+}
+
+/// Returns `true` if `m` is a multicast MAC (LSB of first octet is 1).
+@Inline
+pub fun IsMulticastMac(m: Array[U8, 6]) -> Bool {
+	(m[0] & 0x01u8) != 0u8
+}
+
+/// Returns `true` if two 4-byte IPv4 addresses are equal.
+@Inline
+pub fun Ipv4Eq(a: Array[U8, 4], b: Array[U8, 4]) -> Bool {
+	a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+/// Returns `true` if `ip` is `255.255.255.255`.
+@Inline
+pub fun IsBroadcastIpv4(ip: Array[U8, 4]) -> Bool {
+	ip[0] == 255u8 && ip[1] == 255u8 && ip[2] == 255u8 && ip[3] == 255u8
+}
+
+/// Returns `true` if two 16-byte IPv6 addresses are equal.
+pub fun Ipv6Eq(a: Array[U8, 16], b: Array[U8, 16]) -> Bool {
+	var i: I64 = 0
+	for i < 16 {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// RFC 9293 modular 32-bit sequence comparison: `a < b` (modulo `2^32`).
+@Inline
+pub fun SeqLt(a: U32, b: U32) -> Bool {
+	(a - b) as I32 < 0i32
+}
+
+/// RFC 9293 modular 32-bit sequence comparison: `a <= b` (modulo `2^32`).
+@Inline
+pub fun SeqLe(a: U32, b: U32) -> Bool {
+	(a - b) as I32 <= 0i32
+}
+
+/// RFC 9293 modular 32-bit sequence comparison: `a > b` (modulo `2^32`).
+@Inline
+pub fun SeqGt(a: U32, b: U32) -> Bool {
+	(a - b) as I32 > 0i32
+}
+
+/// RFC 9293 modular 32-bit sequence comparison: `a >= b` (modulo `2^32`).
+@Inline
+pub fun SeqGe(a: U32, b: U32) -> Bool {
+	(a - b) as I32 >= 0i32
+}
+
+/// Returns `true` if `x` lies in the half-open modular interval `[lo, hi)` (modulo `2^32`).
+@Inline
+pub fun SeqInHalfOpen(x: U32, lo: U32, hi: U32) -> Bool {
+	SeqGe(x, lo) && SeqLt(x, hi)
+}

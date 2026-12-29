@@ -1,0 +1,37 @@
+//! Hosted buffer & hex formatting utilities built on `lin-community/bytes`.
+//!
+//! Isolated behind `@file:When(BuildTarget.HAS_GC)` so all core protocol modules
+//! compile cleanly under `--bare`, `aarch64-none --bare`, and `riscv64-none --bare`.
+
+@file:When(BuildTarget.HAS_GC)
+
+import bytes
+
+/// Encodes a raw network frame slice into lowercase hexadecimal using `bytes.HexEncodeSlice`.
+pub fun EncodeFrameHex(frame: Slice[U8]) -> String {
+	bytes.HexEncodeSlice(frame)
+}
+
+/// Formats a 6-byte Ethernet MAC address as lowercase colon-separated hex (`aa:bb:cc:dd:ee:ff`).
+pub fun FormatMacHex(mac: Array[U8, 6]) -> String {
+	let hex = bytes.HexEncodeSlice(mac.AsSlice())
+	let out = List[U8].WithCapacity(17)
+	let hb = hex.Bytes()
+	var i: I64 = 0
+	for i < 6 {
+		if i > 0 {
+			out.Push(b':')
+		}
+		out.Push(hb[i * 2])
+		out.Push(hb[i * 2 + 1])
+		i += 1
+	}
+	bytes.ToStringBytes(out)
+}
+
+/// Clones a raw frame slice into a managed `List[U8]` via `bytes.AppendSlice`.
+pub fun CloneFrameBytes(frame: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(frame.Len())
+	bytes.AppendSlice(out, frame)
+	out
+}

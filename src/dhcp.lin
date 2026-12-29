@@ -1,0 +1,438 @@
+//! Zero-GC RFC 2131 DHCPv4 Discover / Offer / Request / Ack packet codec.
+@file:NoGC
+
+/// Well-known UDP ports for DHCPv4 server (67) and client (68).
+pub const DHCP_SERVER_PORT: U16 = 67u16
+pub const DHCP_CLIENT_PORT: U16 = 68u16
+
+/// Minimum BOOTP/DHCPv4 fixed header length including the 4-byte magic cookie (236 + 4 = 240).
+pub const DHCP_MIN_LEN: I64 = 240
+
+/// DHCPv4 magic cookie (`99.130.83.99` = `0x63825363`).
+pub const DHCP_MAGIC_COOKIE: U32 = 0x63825363u32
+
+/// BOOTP operation codes.
+pub const DHCP_OP_BOOTREQUEST: U8 = 1u8
+pub const DHCP_OP_BOOTREPLY: U8 = 2u8
+
+/// Standard DHCP option codes.
+const DHCP_OPT_PAD: U8 = 0u8
+const DHCP_OPT_SUBNET_MASK: U8 = 1u8
+const DHCP_OPT_ROUTER: U8 = 3u8
+const DHCP_OPT_DNS: U8 = 6u8
+const DHCP_OPT_REQUESTED_IP: U8 = 50u8
+const DHCP_OPT_LEASE_TIME: U8 = 51u8
+const DHCP_OPT_MSG_TYPE: U8 = 53u8
+const DHCP_OPT_SERVER_ID: U8 = 54u8
+const DHCP_OPT_END: U8 = 255u8
+
+/// RFC 2131 DHCPv4 Option 53 message types.
+pub enum DhcpMessageType {
+	Discover
+	Offer
+	Request
+	Decline
+	Ack
+	Nak
+	Release
+}
+
+def DhcpMessageType: Eq {
+	pub fun Eq(self, other: DhcpMessageType) -> Bool {
+		self.ToU8() == other.ToU8()
+	}
+
+	pub fun ToU8(self) -> U8 {
+		match self {
+			.Discover => 1u8
+			.Offer => 2u8
+			.Request => 3u8
+			.Decline => 4u8
+			.Ack => 5u8
+			.Nak => 6u8
+			.Release => 7u8
+		}
+	}
+
+	pub fun FromU8(v: U8) -> DhcpMessageType ! NetError {
+		if v == 1u8 {
+			return .Ok(.Discover)
+		}
+		if v == 2u8 {
+			return .Ok(.Offer)
+		}
+		if v == 3u8 {
+			return .Ok(.Request)
+		}
+		if v == 4u8 {
+			return .Ok(.Decline)
+		}
+		if v == 5u8 {
+			return .Ok(.Ack)
+		}
+		if v == 6u8 {
+			return .Ok(.Nak)
+		}
+		if v == 7u8 {
+			return .Ok(.Release)
+		}
+		.Err(NewNetError(.MalformedPacket, "net-bare: unsupported DHCPv4 message type"))
+	}
+}
+
+/// Decoded or buildable RFC 2131 DHCPv4 packet (zero heap allocation).
+pub struct DhcpPacket {
+	pub op: U8
+	pub xid: U32
+	pub secs: U16
+	pub flags: U16
+	pub ciaddr: Array[U8, 4]
+	pub yiaddr: Array[U8, 4]
+	pub siaddr: Array[U8, 4]
+	pub giaddr: Array[U8, 4]
+	pub chaddr: Array[U8, 6]
+	pub msgType: DhcpMessageType
+	pub hasSubnetMask: Bool
+	pub subnetMask: Array[U8, 4]
+	pub hasRouter: Bool
+	pub router: Array[U8, 4]
+	pub hasDns: Bool
+	pub dns: Array[U8, 4]
+	pub hasServerId: Bool
+	pub serverId: Array[U8, 4]
+	pub hasRequestedIp: Bool
+	pub requestedIp: Array[U8, 4]
+	pub hasLeaseTime: Bool
+	pub leaseTimeSecs: U32
+}
+
+def DhcpPacket {
+	/// Constructs a DHCPv4 DISCOVER packet.
+	pub fun Discover(xid: U32, clientMac: Array[U8, 6]) -> DhcpPacket {
+		DhcpPacket{
+			op: DHCP_OP_BOOTREQUEST
+			xid: xid
+			secs: 0u16
+			flags: 0x8000u16
+			ciaddr: Array.Zero()
+			yiaddr: Array.Zero()
+			siaddr: Array.Zero()
+			giaddr: Array.Zero()
+			chaddr: clientMac
+			msgType: .Discover
+			hasSubnetMask: false
+			subnetMask: Array.Zero()
+			hasRouter: false
+			router: Array.Zero()
+			hasDns: false
+			dns: Array.Zero()
+			hasServerId: false
+			serverId: Array.Zero()
+			hasRequestedIp: false
+			requestedIp: Array.Zero()
+			hasLeaseTime: false
+			leaseTimeSecs: 0u32
+		}
+	}
+
+	/// Constructs a DHCPv4 OFFER packet.
+	pub fun Offer(
+		xid: U32,
+		clientMac: Array[U8, 6],
+		offeredIp: Array[U8, 4],
+		serverIp: Array[U8, 4],
+		subnetMask: Array[U8, 4],
+		router: Array[U8, 4],
+		leaseSecs: U32,
+	) -> DhcpPacket {
+		DhcpPacket{
+			op: DHCP_OP_BOOTREPLY
+			xid: xid
+			secs: 0u16
+			flags: 0x8000u16
+			ciaddr: Array.Zero()
+			yiaddr: offeredIp
+			siaddr: serverIp
+			giaddr: Array.Zero()
+			chaddr: clientMac
+			msgType: .Offer
+			hasSubnetMask: true
+			subnetMask: subnetMask
+			hasRouter: true
+			router: router
+			hasDns: false
+			dns: Array.Zero()
+			hasServerId: true
+			serverId: serverIp
+			hasRequestedIp: false
+			requestedIp: Array.Zero()
+			hasLeaseTime: true
+			leaseTimeSecs: leaseSecs
+		}
+	}
+
+	/// Constructs a DHCPv4 REQUEST packet.
+	pub fun Request(
+		xid: U32,
+		clientMac: Array[U8, 6],
+		requestedIp: Array[U8, 4],
+		serverIp: Array[U8, 4],
+	) -> DhcpPacket {
+		DhcpPacket{
+			op: DHCP_OP_BOOTREQUEST
+			xid: xid
+			secs: 0u16
+			flags: 0x8000u16
+			ciaddr: Array.Zero()
+			yiaddr: Array.Zero()
+			siaddr: Array.Zero()
+			giaddr: Array.Zero()
+			chaddr: clientMac
+			msgType: .Request
+			hasSubnetMask: false
+			subnetMask: Array.Zero()
+			hasRouter: false
+			router: Array.Zero()
+			hasDns: false
+			dns: Array.Zero()
+			hasServerId: true
+			serverId: serverIp
+			hasRequestedIp: true
+			requestedIp: requestedIp
+			hasLeaseTime: false
+			leaseTimeSecs: 0u32
+		}
+	}
+
+	/// Constructs a DHCPv4 ACK packet.
+	pub fun Ack(
+		xid: U32,
+		clientMac: Array[U8, 6],
+		assignedIp: Array[U8, 4],
+		serverIp: Array[U8, 4],
+		subnetMask: Array[U8, 4],
+		router: Array[U8, 4],
+		dns: Array[U8, 4],
+		leaseSecs: U32,
+	) -> DhcpPacket {
+		DhcpPacket{
+			op: DHCP_OP_BOOTREPLY
+			xid: xid
+			secs: 0u16
+			flags: 0x8000u16
+			ciaddr: Array.Zero()
+			yiaddr: assignedIp
+			siaddr: serverIp
+			giaddr: Array.Zero()
+			chaddr: clientMac
+			msgType: .Ack
+			hasSubnetMask: true
+			subnetMask: subnetMask
+			hasRouter: true
+			router: router
+			hasDns: true
+			dns: dns
+			hasServerId: true
+			serverId: serverIp
+			hasRequestedIp: false
+			requestedIp: Array.Zero()
+			hasLeaseTime: true
+			leaseTimeSecs: leaseSecs
+		}
+	}
+}
+
+fun WriteOptIp4(dst: Slice[U8], off: I64, code: U8, ip: Array[U8, 4]) -> I64 ! NetError {
+	if !HasBytes(dst.Len(), off, 6) {
+		return .Err(NewNetError(.BufferTooSmall, "net-bare: DHCP buffer too small for IPv4 option"))
+	}
+	dst[off] = code
+	dst[off + 1] = 4u8
+	dst[off + 2] = ip[0]
+	dst[off + 3] = ip[1]
+	dst[off + 4] = ip[2]
+	dst[off + 5] = ip[3]
+	.Ok(off + 6)
+}
+
+/// Encodes `pkt` into `dst` (at least 244 bytes + options), returning total bytes written.
+pub fun EncodeDhcpv4(pkt: DhcpPacket, dst: Slice[U8]) -> I64 ! NetError {
+	if !HasBytes(dst.Len(), 0, DHCP_MIN_LEN + 4) {
+		return .Err(NewNetError(.BufferTooSmall, "net-bare: DHCP destination buffer too small"))
+	}
+	if pkt.op != DHCP_OP_BOOTREQUEST && pkt.op != DHCP_OP_BOOTREPLY {
+		return .Err(NewNetError(.InvalidInput, "net-bare: DHCP op must be 1 or 2"))
+	}
+	var z: I64 = 0
+	for z < DHCP_MIN_LEN {
+		dst[z] = 0u8
+		z += 1
+	}
+	dst[0] = pkt.op
+	dst[1] = 1u8
+	dst[2] = 6u8
+	dst[3] = 0u8
+	PutU32Be(dst, 4, pkt.xid)
+	PutU16Be(dst, 8, pkt.secs)
+	PutU16Be(dst, 10, pkt.flags)
+	var i: I64 = 0
+	for i < 4 {
+		dst[12 + i] = pkt.ciaddr[i]
+		dst[16 + i] = pkt.yiaddr[i]
+		dst[20 + i] = pkt.siaddr[i]
+		dst[24 + i] = pkt.giaddr[i]
+		i += 1
+	}
+	var m: I64 = 0
+	for m < 6 {
+		dst[28 + m] = pkt.chaddr[m]
+		m += 1
+	}
+	PutU32Be(dst, 236, DHCP_MAGIC_COOKIE)
+
+	var off: I64 = DHCP_MIN_LEN
+	// Option 53: DHCP Message Type
+	dst[off] = DHCP_OPT_MSG_TYPE
+	dst[off + 1] = 1u8
+	dst[off + 2] = pkt.msgType.ToU8()
+	off += 3
+
+	if pkt.hasSubnetMask {
+		off = try WriteOptIp4(dst, off, DHCP_OPT_SUBNET_MASK, pkt.subnetMask)
+	}
+	if pkt.hasRouter {
+		off = try WriteOptIp4(dst, off, DHCP_OPT_ROUTER, pkt.router)
+	}
+	if pkt.hasDns {
+		off = try WriteOptIp4(dst, off, DHCP_OPT_DNS, pkt.dns)
+	}
+	if pkt.hasRequestedIp {
+		off = try WriteOptIp4(dst, off, DHCP_OPT_REQUESTED_IP, pkt.requestedIp)
+	}
+	if pkt.hasServerId {
+		off = try WriteOptIp4(dst, off, DHCP_OPT_SERVER_ID, pkt.serverId)
+	}
+	if pkt.hasLeaseTime {
+		if !HasBytes(dst.Len(), off, 6) {
+			return .Err(NewNetError(.BufferTooSmall, "net-bare: DHCP buffer too small for lease time option"))
+		}
+		dst[off] = DHCP_OPT_LEASE_TIME
+		dst[off + 1] = 4u8
+		PutU32Be(dst, off + 2, pkt.leaseTimeSecs)
+		off += 6
+	}
+
+	if !HasBytes(dst.Len(), off, 1) {
+		return .Err(NewNetError(.BufferTooSmall, "net-bare: DHCP buffer too small for End option"))
+	}
+	dst[off] = DHCP_OPT_END
+	.Ok(off + 1)
+}
+
+/// Strictly decodes and validates a DHCPv4 packet from `buf`.
+pub fun DecodeDhcpv4(buf: Slice[U8]) -> DhcpPacket ! NetError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, DHCP_MIN_LEN) {
+		return .Err(NewNetError(.MalformedPacket, "net-bare: truncated DHCPv4 packet (< 240 bytes)"))
+	}
+	let op = buf[0]
+	if op != DHCP_OP_BOOTREQUEST && op != DHCP_OP_BOOTREPLY {
+		return .Err(NewNetError(.MalformedPacket, "net-bare: invalid DHCPv4 op"))
+	}
+	if buf[1] != 1u8 || buf[2] != 6u8 {
+		return .Err(NewNetError(.MalformedPacket, "net-bare: unsupported DHCPv4 htype/hlen"))
+	}
+	if GetU32Be(buf, 236) != DHCP_MAGIC_COOKIE {
+		return .Err(NewNetError(.MalformedPacket, "net-bare: invalid DHCPv4 magic cookie"))
+	}
+
+	var pkt = DhcpPacket.Discover(GetU32Be(buf, 4), Array.Zero())
+	pkt.op = op
+	pkt.secs = GetU16Be(buf, 8)
+	pkt.flags = GetU16Be(buf, 10)
+	var i: I64 = 0
+	for i < 4 {
+		pkt.ciaddr[i] = buf[12 + i]
+		pkt.yiaddr[i] = buf[16 + i]
+		pkt.siaddr[i] = buf[20 + i]
+		pkt.giaddr[i] = buf[24 + i]
+		i += 1
+	}
+	var m: I64 = 0
+	for m < 6 {
+		pkt.chaddr[m] = buf[28 + m]
+		m += 1
+	}
+
+	var hasMsgType = false
+	var off: I64 = DHCP_MIN_LEN
+	var steps: I64 = 0
+	for off < n && steps < 128 {
+		steps += 1
+		let code = buf[off]
+		if code == DHCP_OPT_PAD {
+			off += 1
+			continue
+		}
+		if code == DHCP_OPT_END {
+			break
+		}
+		if !HasBytes(n, off, 2) {
+			return .Err(NewNetError(.MalformedPacket, "net-bare: truncated DHCPv4 option header"))
+		}
+		let optLen = buf[off + 1] as I64
+		if !HasBytes(n, off + 2, optLen) {
+			return .Err(NewNetError(.MalformedPacket, "net-bare: DHCPv4 option length exceeds buffer"))
+		}
+		let valOff = off + 2
+		if code == DHCP_OPT_MSG_TYPE {
+			if optLen != 1 {
+				return .Err(NewNetError(.MalformedPacket, "net-bare: DHCPv4 option 53 length != 1"))
+			}
+			pkt.msgType = try DhcpMessageType.FromU8(buf[valOff])
+			hasMsgType = true
+		} else if code == DHCP_OPT_SUBNET_MASK {
+			if optLen != 4 {
+				return .Err(NewNetError(.MalformedPacket, "net-bare: DHCPv4 subnet mask length != 4"))
+			}
+			pkt.hasSubnetMask = true
+			pkt.subnetMask = MakeIpv4(buf[valOff], buf[valOff + 1], buf[valOff + 2], buf[valOff + 3])
+		} else if code == DHCP_OPT_ROUTER {
+			if optLen < 4 || optLen % 4 != 0 {
+				return .Err(NewNetError(.MalformedPacket, "net-bare: DHCPv4 router option invalid length"))
+			}
+			pkt.hasRouter = true
+			pkt.router = MakeIpv4(buf[valOff], buf[valOff + 1], buf[valOff + 2], buf[valOff + 3])
+		} else if code == DHCP_OPT_DNS {
+			if optLen < 4 || optLen % 4 != 0 {
+				return .Err(NewNetError(.MalformedPacket, "net-bare: DHCPv4 DNS option invalid length"))
+			}
+			pkt.hasDns = true
+			pkt.dns = MakeIpv4(buf[valOff], buf[valOff + 1], buf[valOff + 2], buf[valOff + 3])
+		} else if code == DHCP_OPT_REQUESTED_IP {
+			if optLen != 4 {
+				return .Err(NewNetError(.MalformedPacket, "net-bare: DHCPv4 requested IP length != 4"))
+			}
+			pkt.hasRequestedIp = true
+			pkt.requestedIp = MakeIpv4(buf[valOff], buf[valOff + 1], buf[valOff + 2], buf[valOff + 3])
+		} else if code == DHCP_OPT_SERVER_ID {
+			if optLen != 4 {
+				return .Err(NewNetError(.MalformedPacket, "net-bare: DHCPv4 server ID length != 4"))
+			}
+			pkt.hasServerId = true
+			pkt.serverId = MakeIpv4(buf[valOff], buf[valOff + 1], buf[valOff + 2], buf[valOff + 3])
+		} else if code == DHCP_OPT_LEASE_TIME {
+			if optLen != 4 {
+				return .Err(NewNetError(.MalformedPacket, "net-bare: DHCPv4 lease time length != 4"))
+			}
+			pkt.hasLeaseTime = true
+			pkt.leaseTimeSecs = GetU32Be(buf, valOff)
+		}
+		off += 2 + optLen
+	}
+
+	if !hasMsgType {
+		return .Err(NewNetError(.MalformedPacket, "net-bare: DHCPv4 packet missing Option 53 message type"))
+	}
+	.Ok(pkt)
+}

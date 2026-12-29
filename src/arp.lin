@@ -1,0 +1,197 @@
+//! Fixed-capacity zero-GC ARP (IPv4) and NDP (IPv6) neighbor caches with TTL aging.
+@file:NoGC
+
+/// Fixed capacity of the ARP cache (IPv4 -> MAC mappings).
+pub const ARP_CACHE_CAP: I64 = 16
+
+/// Default ARP entry lifetime in milliseconds (60 seconds).
+pub const DEFAULT_ARP_TTL_MS: U64 = 60_000u64
+
+/// Fixed capacity of the IPv6 Neighbor Discovery cache (IPv6 -> MAC mappings).
+pub const NDP_CACHE_CAP: I64 = 8
+
+/// Single entry inside the fixed-capacity ARP cache.
+pub struct ArpEntry {
+	pub valid: Bool
+	pub ip: Array[U8, 4]
+	pub mac: Array[U8, 6]
+	pub expiresAtMs: U64
+	pub lastUsedMs: U64
+}
+
+def ArpEntry {
+	pub fun Empty() -> ArpEntry {
+		ArpEntry{
+			valid: false
+			ip: Array.Zero()
+			mac: Array.Zero()
+			expiresAtMs: 0u64
+			lastUsedMs: 0u64
+		}
+	}
+}
+
+/// Fixed-capacity `@NoGC` ARP cache with deterministic TTL expiration and LRU eviction.
+pub struct ArpCache {
+	entries: Array[ArpEntry, 16]
+	ttlMs: U64
+}
+
+def ArpCache {
+	/// Creates an empty `ArpCache` with the given entry TTL in milliseconds.
+	pub fun New(ttlMs: U64) -> ArpCache {
+		let effectiveTtl = if ttlMs == 0u64 {
+			DEFAULT_ARP_TTL_MS
+		} else {
+			ttlMs
+		}
+		ArpCache{ entries: Array.Zero(); ttlMs: effectiveTtl }
+	}
+
+	/// Looks up a non-expired MAC address for `ip` at timestamp `nowMs`.
+	pub fun Lookup(self, ip: Array[U8, 4], nowMs: U64) -> ?Array[U8, 6] {
+		var i: I64 = 0
+		for i < ARP_CACHE_CAP {
+			let ent = self.entries[i]
+			if ent.valid && nowMs < ent.expiresAtMs && Ipv4Eq(ent.ip, ip) {
+				return .Some(ent.mac)
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Inserts or refreshes `(ip -> mac)` at `nowMs`, evicting expired or least-recently-used entries if full.
+	pub fun Insert(var self, ip: Array[U8, 4], mac: Array[U8, 6], nowMs: U64) {
+		let exp = nowMs + self.ttlMs
+		var freeIdx: I64 = -1
+		var oldestIdx: I64 = 0
+		var oldestTs: U64 = U64.MAX
+
+		var i: I64 = 0
+		for i < ARP_CACHE_CAP {
+			let ent = self.entries[i]
+			if ent.valid && Ipv4Eq(ent.ip, ip) {
+				self.entries[i] = ArpEntry{
+					valid: true
+					ip: ip
+					mac: mac
+					expiresAtMs: exp
+					lastUsedMs: nowMs
+				}
+				return
+			}
+			if !ent.valid || nowMs >= ent.expiresAtMs {
+				if freeIdx < 0 {
+					freeIdx = i
+				}
+			} else if ent.lastUsedMs < oldestTs {
+				oldestTs = ent.lastUsedMs
+				oldestIdx = i
+			}
+			i += 1
+		}
+
+		let slot = if freeIdx >= 0 { freeIdx } else { oldestIdx }
+		self.entries[slot] = ArpEntry{
+			valid: true
+			ip: ip
+			mac: mac
+			expiresAtMs: exp
+			lastUsedMs: nowMs
+		}
+	}
+
+	/// Invalidates all entries whose TTL has elapsed at `nowMs`, returning how many entries were purged.
+	pub fun Expire(var self, nowMs: U64) -> I64 {
+		var removed: I64 = 0
+		var i: I64 = 0
+		for i < ARP_CACHE_CAP {
+			if self.entries[i].valid && nowMs >= self.entries[i].expiresAtMs {
+				self.entries[i].valid = false
+				removed += 1
+			}
+			i += 1
+		}
+		removed
+	}
+
+	/// Returns the number of currently active (non-expired) entries at `nowMs`.
+	pub fun ActiveCount(self, nowMs: U64) -> I64 {
+		var count: I64 = 0
+		var i: I64 = 0
+		for i < ARP_CACHE_CAP {
+			if self.entries[i].valid && nowMs < self.entries[i].expiresAtMs {
+				count += 1
+			}
+			i += 1
+		}
+		count
+	}
+}
+
+/// Single entry inside the IPv6 Neighbor Discovery cache.
+pub struct NdpEntry {
+	pub valid: Bool
+	pub ip: Array[U8, 16]
+	pub mac: Array[U8, 6]
+	pub expiresAtMs: U64
+}
+
+/// Fixed-capacity `@NoGC` IPv6 Neighbor cache.
+pub struct NdpCache {
+	entries: Array[NdpEntry, 8]
+	ttlMs: U64
+}
+
+def NdpCache {
+	pub fun New(ttlMs: U64) -> NdpCache {
+		let effectiveTtl = if ttlMs == 0u64 {
+			DEFAULT_ARP_TTL_MS
+		} else {
+			ttlMs
+		}
+		NdpCache{ entries: Array.Zero(); ttlMs: effectiveTtl }
+	}
+
+	pub fun Lookup(self, ip: Array[U8, 16], nowMs: U64) -> ?Array[U8, 6] {
+		var i: I64 = 0
+		for i < NDP_CACHE_CAP {
+			let ent = self.entries[i]
+			if ent.valid && nowMs < ent.expiresAtMs && Ipv6Eq(ent.ip, ip) {
+				return .Some(ent.mac)
+			}
+			i += 1
+		}
+		.None
+	}
+
+	pub fun Insert(var self, ip: Array[U8, 16], mac: Array[U8, 6], nowMs: U64) {
+		let exp = nowMs + self.ttlMs
+		var freeIdx: I64 = -1
+		var i: I64 = 0
+		for i < NDP_CACHE_CAP {
+			let ent = self.entries[i]
+			if ent.valid && Ipv6Eq(ent.ip, ip) {
+				self.entries[i] = NdpEntry{
+					valid: true
+					ip: ip
+					mac: mac
+					expiresAtMs: exp
+				}
+				return
+			}
+			if (!ent.valid || nowMs >= ent.expiresAtMs) && freeIdx < 0 {
+				freeIdx = i
+			}
+			i += 1
+		}
+		let slot = if freeIdx >= 0 { freeIdx } else { 0 }
+		self.entries[slot] = NdpEntry{
+			valid: true
+			ip: ip
+			mac: mac
+			expiresAtMs: exp
+		}
+	}
+}

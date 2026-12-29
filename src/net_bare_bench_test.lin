@@ -1,0 +1,130 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct BenchNetPair {
+	sA: NetStack
+	dA: LoopbackNetDevice
+	sB: NetStack
+	dB: LoopbackNetDevice
+	ipB: Array[U8, 4]
+	cliConn: I64
+	srvConn: I64
+	seq: U16
+	nowMs: U64
+}
+
+fun BenchZero(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchNetBareArpIcmp(b: ^testing.Bench) {
+	let macA = MakeMac(0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8)
+	let macB = MakeMac(0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8)
+	let ipA = MakeIpv4(10u8, 0u8, 0u8, 1u8)
+	let ipB = MakeIpv4(10u8, 0u8, 0u8, 2u8)
+	let mask = MakeIpv4(255u8, 255u8, 255u8, 0u8)
+
+	let st = box BenchNetPair{
+		sA: NetStack.New(NetConfig.New(macA, ipA, mask, ipA))
+		dA: LoopbackNetDevice.New(macA, DEFAULT_MTU)
+		sB: NetStack.New(NetConfig.New(macB, ipB, mask, ipB))
+		dB: LoopbackNetDevice.New(macB, DEFAULT_MTU)
+		ipB: ipB
+		cliConn: -1
+		srvConn: -1
+		seq: 1u16
+		nowMs: 100u64
+	}
+	let pay = b"0123456789abcdef0123456789abcdef"
+	b.SetBytes(14 + 28 + 14 + 28 + (14 + 20 + 8 + 32) * 2)
+	b.Iter { =>
+		_ = (*st).sA.SendArpRequest(var (*st).dA, (*st).ipB)
+		_ = TransferLoopback(var (*st).dA, var (*st).dB)
+		_ = (*st).sB.Poll(var (*st).dB, (*st).nowMs)
+		_ = TransferLoopback(var (*st).dA, var (*st).dB)
+		_ = (*st).sA.Poll(var (*st).dA, (*st).nowMs)
+		_ = (*st).sA.SendIcmpEchoRequest(var (*st).dA, (*st).ipB, 1u16, (*st).seq, pay, (*st).nowMs)
+		(*st).seq += 1u16
+		_ = TransferLoopback(var (*st).dA, var (*st).dB)
+		_ = (*st).sB.Poll(var (*st).dB, (*st).nowMs)
+		_ = TransferLoopback(var (*st).dA, var (*st).dB)
+		_ = (*st).sA.Poll(var (*st).dA, (*st).nowMs)
+		let ok = match (*st).sA.TakeIcmpEchoReply() {
+			.Some(r) => r.payloadLen
+			.None => 0
+		}
+		b.Keep(ok)
+	}
+}
+
+@Bench
+fun BenchNetBareTcpLoopback(b: ^testing.Bench) {
+	let macA = MakeMac(0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x11u8)
+	let macB = MakeMac(0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x22u8)
+	let ipA = MakeIpv4(10u8, 0u8, 1u8, 1u8)
+	let ipB = MakeIpv4(10u8, 0u8, 1u8, 2u8)
+	let mask = MakeIpv4(255u8, 255u8, 255u8, 0u8)
+
+	var sA = NetStack.New(NetConfig.New(macA, ipA, mask, ipA))
+	var sB = NetStack.New(NetConfig.New(macB, ipB, mask, ipB))
+	var dA = LoopbackNetDevice.New(macA, DEFAULT_MTU)
+	var dB = LoopbackNetDevice.New(macB, DEFAULT_MTU)
+	sA.InsertArp(ipB, macB, 100u64)
+	sB.InsertArp(ipA, macA, 100u64)
+
+	let srvConn = match sB.TcpListen(8080u16) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let cliConn = match sA.TcpConnect(var dA, ipB, 8080u16, 100u64) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var sA, var dA, var sB, var dB, 100u64, 4)
+
+	let st = box BenchNetPair{
+		sA: sA
+		dA: dA
+		sB: sB
+		dB: dB
+		ipB: ipB
+		cliConn: cliConn
+		srvConn: srvConn
+		seq: 0u16
+		nowMs: 100u64
+	}
+	let sendBuf = BenchZero(1024)
+	let recvBuf = BenchZero(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		sendBuf[i] = (i & 0xFF) as U8
+		i += 1
+	}
+	let sSl = sendBuf.AsSlice()
+	let rSl = recvBuf.AsSlice()
+
+	b.SetBytes(1024)
+	b.Iter { =>
+		let wn = match (*st).sA.TcpSend(var (*st).dA, (*st).cliConn, sSl, (*st).nowMs) {
+			.Ok(n) => n
+			.Err(e) => panic e.ToString()
+		}
+		_ = TransferLoopback(var (*st).dA, var (*st).dB)
+		_ = (*st).sB.Poll(var (*st).dB, (*st).nowMs)
+		let rn = match (*st).sB.TcpRecv((*st).srvConn, rSl) {
+			.Ok(n) => n
+			.Err(e) => panic e.ToString()
+		}
+		_ = TransferLoopback(var (*st).dA, var (*st).dB)
+		_ = (*st).sA.Poll(var (*st).dA, (*st).nowMs)
+		b.Keep(wn + rn)
+	}
+}
