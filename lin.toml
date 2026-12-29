@@ -1,7 +1,7 @@
 [package]
 name = "net-bare"
 version = "0.1.0"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Zero-GC pure-Lin bare-metal TCP/IP stack over net-pkt with NetDevice DIP trait, ARP cache, IPv4/IPv6/ICMP/ICMPv6, UDP sockets, RFC 9293 TCP state machine, and DHCPv4 codec."
 description_zh = "基于 net-pkt 的零 GC 纯 Lin 裸机零堆 TCP/IP 网络协议栈：NetDevice DIP 契约、ARP 缓存、IPv4/IPv6/ICMP/ICMPv6、UDP 套接字、RFC 9293 TCP 状态机与 DHCPv4 编解码。"
