@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-基于 `lin-community/net-pkt` 与 `lin-community/bytes` 构建的零 GC、100% 安全纯 Lin 裸机零堆 TCP/IP 网络协议栈。支持裸机无运行时 `--bare`（`aarch64-none`、`riscv64-none`）、`native`、`x86_64-linux` 与 `wasm32-wasi` 目标。要求 Lin `>=0.22.0`。
+基于 `lin-community/net-pkt` 与 `lin-community/bytes` 构建的零 GC、100% 安全纯 Lin 裸机零堆 TCP/IP 网络协议栈。支持裸机无运行时 `--bare`（`aarch64-none`、`riscv64-none`）、`native`、`x86_64-linux`、`x86_64-windows`、`wasm32-wasi` 与 `js-none` 目标。要求 Lin `>=0.22.0-rc.1`。
 
 ## 架构与零重复分层
 
@@ -30,7 +30,7 @@
 
 ```toml
 [dependencies]
-net_bare = { pkg = "lin-community/net-bare", version = ">=0.1.0" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.1.1" }
 ```
 
 ```lin
@@ -59,12 +59,12 @@ fun PingLoopback() -> Bool {
 
 ## 基准测试
 
-在 `aarch64-macos`（`lin 0.22.0-dev`）下运行 `lin bench --samples 3 .` 实测结果：
+在 `aarch64-macos`（`Lin 0.22.0-rc.1`）下运行 `lin bench --opt speed --samples 5 --time 200ms .` 实测结果：
 
-| Benchmark | 中位数 | 均值 | 吞吐量 | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchNetBareArpIcmp` | `23.2 us` | `23.3 us` | `9.5 MB/s` | `0 B` | `0` |
-| `BenchNetBareTcpLoopback` | `49.2 us` | `52.0 us` | `19.8 MB/s` | `0 B` | `0` |
+| Benchmark | 优化前（`0.1.0`） | 优化后（`0.1.1`） | 加速比 | 吞吐量 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchNetBareArpIcmp` | `20.9 us` | `12.0 us` | `1.74x` | `18.5 MB/s` | `0 B` | `0` |
+| `BenchNetBareTcpLoopback` | `46.1 us` | `41.9 us` | `1.10x` | `23.3 MB/s` | `0 B` | `0` |
 
 ## 跨目标验证
 

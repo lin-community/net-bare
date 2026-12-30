@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Zero-GC, 100% safe pure-Lin bare-metal zero-heap TCP/IP network stack built directly on `lin-community/net-pkt` and `lin-community/bytes`. Compiles cleanly across freestanding `--bare` (`aarch64-none`, `riscv64-none`), `native`, `x86_64-linux`, and `wasm32-wasi`. Requires Lin `>=0.22.0`.
+Zero-GC, 100% safe pure-Lin bare-metal zero-heap TCP/IP network stack built directly on `lin-community/net-pkt` and `lin-community/bytes`. Compiles cleanly across freestanding `--bare` (`aarch64-none`, `riscv64-none`), `native`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`, and `js-none`. Requires Lin `>=0.22.0-rc.1`.
 
 ## Architecture & Zero-Duplication Layering
 
@@ -30,7 +30,7 @@ Zero-GC, 100% safe pure-Lin bare-metal zero-heap TCP/IP network stack built dire
 
 ```toml
 [dependencies]
-net_bare = { pkg = "lin-community/net-bare", version = ">=0.1.0" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.1.1" }
 ```
 
 ```lin
@@ -59,12 +59,12 @@ fun PingLoopback() -> Bool {
 
 ## Benchmarks
 
-Measured with `lin bench --samples 3 .` on `aarch64-macos` (`lin 0.22.0-dev`):
+Measured with `lin bench --opt speed --samples 5 --time 200ms .` on `aarch64-macos` (`Lin 0.22.0-rc.1`):
 
-| Benchmark | Median | Mean | Throughput | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchNetBareArpIcmp` | `23.2 us` | `23.3 us` | `9.5 MB/s` | `0 B` | `0` |
-| `BenchNetBareTcpLoopback` | `49.2 us` | `52.0 us` | `19.8 MB/s` | `0 B` | `0` |
+| Benchmark | Before (`0.1.0`) | After (`0.1.1`) | Speedup | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchNetBareArpIcmp` | `20.9 us` | `12.0 us` | `1.74x` | `18.5 MB/s` | `0 B` | `0` |
+| `BenchNetBareTcpLoopback` | `46.1 us` | `41.9 us` | `1.10x` | `23.3 MB/s` | `0 B` | `0` |
 
 ## Cross-Target Verification
 

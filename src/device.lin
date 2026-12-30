@@ -30,6 +30,15 @@ def QueuedFrame {
 	}
 }
 
+@Inline
+fun CopyFrameBytes(dst: Slice[U8], src: Slice[U8], n: I64) {
+	var i: I64 = 0
+	for i < n {
+		dst[i] = src[i]
+		i += 1
+	}
+}
+
 /// Fixed-capacity zero-GC ring buffer of raw Ethernet frames with fault-injection controls.
 pub struct FrameQueue {
 	slots: Array[QueuedFrame, 16]
@@ -86,26 +95,20 @@ def FrameQueue {
 			self.droppedCount += 1
 			return false
 		}
-		let tail = (self.head + self.count) % LOOPBACK_QUEUE_CAP
-		var qf = QueuedFrame.Empty()
-		qf.len = n
-		var i: I64 = 0
-		for i < n {
-			qf.data[i] = frame[i]
-			i += 1
-		}
+		let tail = self.head + self.count & LOOPBACK_QUEUE_CAP - 1
+		self.slots[tail].len = n
+		CopyFrameBytes(self.slots[tail].data.AsSlice(), frame, n)
 		if self.corruptOffset >= 0 && self.corruptOffset < n {
-			qf.data[self.corruptOffset] = qf.data[self.corruptOffset] ^ self.corruptMask
+			self.slots[tail].data[self.corruptOffset] = self.slots[tail].data[self.corruptOffset] ^ self.corruptMask
 			self.corruptOffset = -1
 			self.corruptMask = 0u8
 		}
-		self.slots[tail] = qf
 		self.count += 1
 
 		// If reorder injection is armed and we have at least 2 queued frames, swap the newest two.
 		if self.swapNextTwo && self.count >= 2 {
-			let prevIdx = (self.head + self.count - 2) % LOOPBACK_QUEUE_CAP
-			let lastIdx = (self.head + self.count - 1) % LOOPBACK_QUEUE_CAP
+			let prevIdx = self.head + self.count - 2 & LOOPBACK_QUEUE_CAP - 1
+			let lastIdx = self.head + self.count - 1 & LOOPBACK_QUEUE_CAP - 1
 			let tmp = self.slots[prevIdx]
 			self.slots[prevIdx] = self.slots[lastIdx]
 			self.slots[lastIdx] = tmp
@@ -121,15 +124,9 @@ def FrameQueue {
 		if n <= 0 || n > MAX_FRAME_LEN || self.count >= LOOPBACK_QUEUE_CAP {
 			return false
 		}
-		let tail = (self.head + self.count) % LOOPBACK_QUEUE_CAP
-		var qf = QueuedFrame.Empty()
-		qf.len = n
-		var i: I64 = 0
-		for i < n {
-			qf.data[i] = frame[i]
-			i += 1
-		}
-		self.slots[tail] = qf
+		let tail = self.head + self.count & LOOPBACK_QUEUE_CAP - 1
+		self.slots[tail].len = n
+		CopyFrameBytes(self.slots[tail].data.AsSlice(), frame, n)
 		self.count += 1
 		true
 	}
@@ -139,18 +136,15 @@ def FrameQueue {
 		if self.count == 0 {
 			return 0
 		}
-		let qf = self.slots[self.head]
-		if dst.Len() < qf.len {
+		let h = self.head
+		let flen = self.slots[h].len
+		if dst.Len() < flen {
 			return -1
 		}
-		var i: I64 = 0
-		for i < qf.len {
-			dst[i] = qf.data[i]
-			i += 1
-		}
-		self.head = (self.head + 1) % LOOPBACK_QUEUE_CAP
+		CopyFrameBytes(dst, self.slots[h].data.AsSlice(), flen)
+		self.head = h + 1 & LOOPBACK_QUEUE_CAP - 1
 		self.count -= 1
-		qf.len
+		flen
 	}
 }
 
@@ -258,25 +252,30 @@ def LoopbackNetDevice: NetDevice {
 /// Returns total frames delivered across both directions.
 pub fun TransferLoopback(var a: LoopbackNetDevice, var b: LoopbackNetDevice) -> I64 {
 	var moved: I64 = 0
-	let scratch: Array[U8, 1600] = Array.Zero()
-	for a.tx.Len() > 0 {
-		let n = a.tx.PopInto(scratch.AsSlice())
-		if n > 0 {
-			if b.rx.PushRaw(scratch.AsSlice()[0..n]) {
-				moved += 1
-			}
-		} else {
-			break
+	for a.tx.count > 0 && b.rx.count < LOOPBACK_QUEUE_CAP {
+		let srcIdx = a.tx.head
+		let n = a.tx.slots[srcIdx].len
+		a.tx.head = srcIdx + 1 & LOOPBACK_QUEUE_CAP - 1
+		a.tx.count -= 1
+		if n > 0 && n <= MAX_FRAME_LEN {
+			let dstIdx = b.rx.head + b.rx.count & LOOPBACK_QUEUE_CAP - 1
+			b.rx.slots[dstIdx].len = n
+			CopyFrameBytes(b.rx.slots[dstIdx].data.AsSlice(), a.tx.slots[srcIdx].data.AsSlice(), n)
+			b.rx.count += 1
+			moved += 1
 		}
 	}
-	for b.tx.Len() > 0 {
-		let n = b.tx.PopInto(scratch.AsSlice())
-		if n > 0 {
-			if a.rx.PushRaw(scratch.AsSlice()[0..n]) {
-				moved += 1
-			}
-		} else {
-			break
+	for b.tx.count > 0 && a.rx.count < LOOPBACK_QUEUE_CAP {
+		let srcIdx = b.tx.head
+		let n = b.tx.slots[srcIdx].len
+		b.tx.head = srcIdx + 1 & LOOPBACK_QUEUE_CAP - 1
+		b.tx.count -= 1
+		if n > 0 && n <= MAX_FRAME_LEN {
+			let dstIdx = a.rx.head + a.rx.count & LOOPBACK_QUEUE_CAP - 1
+			a.rx.slots[dstIdx].len = n
+			CopyFrameBytes(a.rx.slots[dstIdx].data.AsSlice(), b.tx.slots[srcIdx].data.AsSlice(), n)
+			a.rx.count += 1
+			moved += 1
 		}
 	}
 	moved

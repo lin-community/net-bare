@@ -52,9 +52,8 @@ def ArpCache {
 	pub fun Lookup(self, ip: Array[U8, 4], nowMs: U64) -> ?Array[U8, 6] {
 		var i: I64 = 0
 		for i < ARP_CACHE_CAP {
-			let ent = self.entries[i]
-			if ent.valid && nowMs < ent.expiresAtMs && Ipv4Eq(ent.ip, ip) {
-				return .Some(ent.mac)
+			if self.entries[i].valid && nowMs < self.entries[i].expiresAtMs && Ipv4Eq(self.entries[i].ip, ip) {
+				return .Some(self.entries[i].mac)
 			}
 			i += 1
 		}
