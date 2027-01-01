@@ -1,0 +1,300 @@
+//! PAL-47-aligned zero-GC non-blocking socket helpers and `lin_pal_net_*` entry points.
+@file:NoGC
+
+def NetStack {
+	/// Checks non-blocking TCP connect progress against `deadline` at `nowMs`.
+	pub fun TcpConnectPoll(self, connId: I64, deadline: NetDeadline, nowMs: U64) -> NetIoStatus ! NetError {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return .Err(NewNetError(.InvalidInput, "net-bare: invalid TCP connection id"))
+		}
+		if self.tcpConns[connId].resetByPeer {
+			return .Ok(.Reset)
+		}
+		let st = self.tcpConns[connId].state
+		if st == .Established || st == .CloseWait {
+			return .Ok(.Ready)
+		}
+		if st == .Closed {
+			return .Ok(.Closed)
+		}
+		if deadline.IsExpired(nowMs) {
+			return .Ok(.TimedOut)
+		}
+		.Ok(.WouldBlock)
+	}
+
+	/// Performs a non-blocking TCP read with deadline evaluation at `nowMs`.
+	pub fun TcpReadNonBlock(
+		var self,
+		connId: I64,
+		dst: Slice[U8],
+		deadline: NetDeadline,
+		nowMs: U64,
+	) -> NetIoResult ! NetError {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return .Err(NewNetError(.InvalidInput, "net-bare: invalid TCP connection id"))
+		}
+		let rem = deadline.RemainingMs(nowMs)
+		if self.tcpConns[connId].rxLen > 0 {
+			let n = self.tcpConns[connId].PopRx(dst)
+			return .Ok(NetIoResult{ status: .Ready; bytes: n; remainingMs: rem })
+		}
+		if self.tcpConns[connId].resetByPeer {
+			return .Ok(NetIoResult{ status: .Reset; bytes: 0; remainingMs: rem })
+		}
+		let st = self.tcpConns[connId].state
+		if st == .CloseWait || st == .Closing || st == .LastAck || st == .TimeWait || st == .Closed {
+			return .Ok(NetIoResult{ status: .Closed; bytes: 0; remainingMs: rem })
+		}
+		if deadline.IsExpired(nowMs) {
+			return .Ok(NetIoResult{ status: .TimedOut; bytes: 0; remainingMs: 0u64 })
+		}
+		.Ok(NetIoResult{ status: .WouldBlock; bytes: 0; remainingMs: rem })
+	}
+
+	/// Queues outbound TCP bytes with TX backpressure and deadline checks without touching a device.
+	fun TcpQueueNonBlock(
+		var self,
+		connId: I64,
+		data: Slice[U8],
+		deadline: NetDeadline,
+		nowMs: U64,
+	) -> NetIoResult ! NetError {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return .Err(NewNetError(.InvalidInput, "net-bare: invalid TCP connection id"))
+		}
+		let rem = deadline.RemainingMs(nowMs)
+		if self.tcpConns[connId].resetByPeer {
+			return .Ok(NetIoResult{ status: .Reset; bytes: 0; remainingMs: rem })
+		}
+		let st = self.tcpConns[connId].state
+		if st == .SynSent || st == .SynRcvd || st == .Listen {
+			if deadline.IsExpired(nowMs) {
+				return .Ok(NetIoResult{ status: .TimedOut; bytes: 0; remainingMs: 0u64 })
+			}
+			return .Ok(NetIoResult{ status: .WouldBlock; bytes: 0; remainingMs: rem })
+		}
+		if self.tcpConns[connId].finQueued || (st != .Established && st != .CloseWait) {
+			return .Ok(NetIoResult{ status: .Closed; bytes: 0; remainingMs: rem })
+		}
+		if data.Len() == 0 {
+			return .Ok(NetIoResult{ status: .Ready; bytes: 0; remainingMs: rem })
+		}
+		if TCP_BUF_CAP - self.tcpConns[connId].txLen <= 0 {
+			if deadline.IsExpired(nowMs) {
+				return .Ok(NetIoResult{ status: .TimedOut; bytes: 0; remainingMs: 0u64 })
+			}
+			return .Ok(NetIoResult{ status: .WouldBlock; bytes: 0; remainingMs: rem })
+		}
+		let queued = self.tcpConns[connId].PushTx(data)
+		.Ok(NetIoResult{ status: .Ready; bytes: queued; remainingMs: rem })
+	}
+
+	/// Performs a non-blocking TCP write with TX ring backpressure and deadline evaluation at `nowMs`.
+	pub fun TcpWriteNonBlock[D](
+		var self,
+		var dev: D,
+		connId: I64,
+		data: Slice[U8],
+		deadline: NetDeadline,
+		nowMs: U64,
+	) -> NetIoResult ! NetError where D: NetDevice {
+		let res = try self.TcpQueueNonBlock(connId, data, deadline, nowMs)
+		if res.status == .Ready && res.bytes > 0 {
+			try self.FlushTcpTx(var dev, connId, nowMs)
+		}
+		.Ok(res)
+	}
+
+	/// Performs a non-blocking UDP receive with deadline evaluation at `nowMs`.
+	pub fun UdpRecvNonBlock(
+		var self,
+		sockId: I64,
+		dst: Slice[U8],
+		deadline: NetDeadline,
+		nowMs: U64,
+	) -> UdpRecvResult ! NetError {
+		let emptyInfo = UdpDatagramInfo{
+			srcIp: Array.Zero()
+			srcPort: 0u16
+			dstPort: 0u16
+			len: 0
+		}
+		let rem = deadline.RemainingMs(nowMs)
+		let opt = try self.UdpRecvFrom(sockId, dst)
+		match opt {
+			.Some(info) => .Ok(UdpRecvResult{
+				status: .Ready
+				hasDatagram: true
+				info: info
+				remainingMs: rem
+			})
+			.None => {
+				if deadline.IsExpired(nowMs) {
+					return .Ok(UdpRecvResult{
+						status: .TimedOut
+						hasDatagram: false
+						info: emptyInfo
+						remainingMs: 0u64
+					})
+				}
+				.Ok(UdpRecvResult{
+					status: .WouldBlock
+					hasDatagram: false
+					info: emptyInfo
+					remainingMs: rem
+				})
+			}
+		}
+	}
+}
+
+// --- PAL-47-aligned zero-GC `lin_pal_net_*` primitives ---
+
+/// PAL-47: evaluates readiness bitmasks for `entries` without pumping the device.
+pub fun lin_pal_net_poll_ready(var stack: NetStack, entries: Slice[PollEntry]) -> I64 {
+	stack.PollReady(entries)
+}
+
+/// PAL-47: pumps `dev` frames and TCP timers at `nowMs`, then updates `entries` readiness bitmasks.
+pub fun lin_pal_net_poll[D](
+	var stack: NetStack,
+	var dev: D,
+	entries: Slice[PollEntry],
+	nowMs: U64,
+) -> I64 where D: NetDevice {
+	_ = stack.Poll(var dev, nowMs)
+	stack.PollReady(entries)
+}
+
+/// PAL-47: queries raw readiness events (`POLL_READABLE | POLL_WRITABLE | POLL_ERR | POLL_HUP`) for one socket.
+pub fun lin_pal_net_socket_events(var stack: NetStack, kind: SocketKind, id: I64) -> U32 {
+	stack.SocketEvents(kind, id)
+}
+
+/// PAL-47: opens a passive TCP listening socket on `port`.
+pub fun lin_pal_net_tcp_listen(var stack: NetStack, port: U16) -> I64 ! NetError {
+	stack.TcpListen(port)
+}
+
+/// PAL-47: initiates a non-blocking TCP connect to `(dstIp, dstPort)`.
+pub fun lin_pal_net_tcp_connect[D](
+	var stack: NetStack,
+	var dev: D,
+	dstIp: Array[U8, 4],
+	dstPort: U16,
+	nowMs: U64,
+) -> I64 ! NetError where D: NetDevice {
+	stack.TcpConnect(var dev, dstIp, dstPort, nowMs)
+}
+
+/// PAL-47: checks non-blocking TCP connect completion or deadline expiration.
+pub fun lin_pal_net_tcp_connect_poll(
+	var stack: NetStack,
+	connId: I64,
+	deadline: NetDeadline,
+	nowMs: U64,
+) -> NetIoStatus ! NetError {
+	stack.TcpConnectPoll(connId, deadline, nowMs)
+}
+
+/// PAL-47: non-blocking TCP read with deadline state.
+pub fun lin_pal_net_tcp_read(
+	var stack: NetStack,
+	connId: I64,
+	dst: Slice[U8],
+	deadline: NetDeadline,
+	nowMs: U64,
+) -> NetIoResult ! NetError {
+	stack.TcpReadNonBlock(connId, dst, deadline, nowMs)
+}
+
+/// PAL-47: non-blocking TCP write with TX backpressure and deadline state.
+pub fun lin_pal_net_tcp_write[D](
+	var stack: NetStack,
+	var dev: D,
+	connId: I64,
+	data: Slice[U8],
+	deadline: NetDeadline,
+	nowMs: U64,
+) -> NetIoResult ! NetError where D: NetDevice {
+	let res = try stack.TcpQueueNonBlock(connId, data, deadline, nowMs)
+	if res.status == .Ready && res.bytes > 0 {
+		try stack.FlushTcpTx(var dev, connId, nowMs)
+	}
+	.Ok(res)
+}
+
+/// PAL-47: initiates graceful TCP FIN close.
+pub fun lin_pal_net_tcp_close[D](
+	var stack: NetStack,
+	var dev: D,
+	connId: I64,
+	nowMs: U64,
+) -> Unit ! NetError where D: NetDevice {
+	stack.TcpClose(var dev, connId, nowMs)
+}
+
+/// PAL-47: sends immediate TCP RST abort.
+pub fun lin_pal_net_tcp_abort[D](
+	var stack: NetStack,
+	var dev: D,
+	connId: I64,
+	nowMs: U64,
+) -> Unit ! NetError where D: NetDevice {
+	stack.TcpAbort(var dev, connId, nowMs)
+}
+
+/// PAL-47: binds a UDP socket to `port` (`0` allocates an ephemeral port).
+pub fun lin_pal_net_udp_bind(var stack: NetStack, port: U16) -> I64 ! NetError {
+	stack.UdpBind(port)
+}
+
+/// PAL-47: sends a UDP datagram to `(dstIp, dstPort)`.
+pub fun lin_pal_net_udp_send[D](
+	var stack: NetStack,
+	var dev: D,
+	sockId: I64,
+	dstIp: Array[U8, 4],
+	dstPort: U16,
+	payload: Slice[U8],
+	nowMs: U64,
+) -> I64 ! NetError where D: NetDevice {
+	let total = try stack.PrepareUdpIpv4Frame(sockId, dstIp, dstPort, payload, dev.Mtu(), nowMs)
+	try stack.TransmitPreparedUdp(var dev, total)
+	.Ok(payload.Len())
+}
+
+/// PAL-47: non-blocking UDP receive with deadline state.
+pub fun lin_pal_net_udp_recv(
+	var stack: NetStack,
+	sockId: I64,
+	dst: Slice[U8],
+	deadline: NetDeadline,
+	nowMs: U64,
+) -> UdpRecvResult ! NetError {
+	stack.UdpRecvNonBlock(sockId, dst, deadline, nowMs)
+}
+
+/// PAL-47: closes a bound UDP socket.
+pub fun lin_pal_net_udp_close(var stack: NetStack, sockId: I64) -> Unit ! NetError {
+	stack.UdpClose(sockId)
+}
+
+/// PAL-47: constructs a relative monotonic deadline `timeoutMs` after `nowMs`.
+@Inline
+pub fun lin_pal_net_deadline_after(nowMs: U64, timeoutMs: U64) -> NetDeadline {
+	NetDeadline.FromTimeout(nowMs, timeoutMs)
+}
+
+/// PAL-47: returns `true` when `deadline` has expired at `nowMs`.
+@Inline
+pub fun lin_pal_net_deadline_expired(deadline: NetDeadline, nowMs: U64) -> Bool {
+	deadline.IsExpired(nowMs)
+}
+
+/// PAL-47: returns remaining milliseconds before `deadline` expires at `nowMs`.
+@Inline
+pub fun lin_pal_net_deadline_remaining(deadline: NetDeadline, nowMs: U64) -> U64 {
+	deadline.RemainingMs(nowMs)
+}

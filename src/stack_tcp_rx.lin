@@ -1,0 +1,371 @@
+//! Inbound RFC 9293 TCP segment processing and retransmit/persist/TIME_WAIT timers for `NetStack`.
+@file:NoGC
+
+import net_pkt
+
+def NetStack {
+	fun FindTcpConn(self, localPort: U16, remoteIp: Array[U8, 4], remotePort: U16) -> I64 {
+		var listenIdx: I64 = -1
+		var i: I64 = 0
+		for i < MAX_TCP_CONNS {
+			let c = self.tcpConns[i]
+			if c.inUse {
+				if c.state != .Listen && c.state != .Closed && c.localPort == localPort &&
+						c.remotePort == remotePort && Ipv4Eq(c.remoteIp, remoteIp) {
+					return i
+				}
+				if c.state == .Listen && c.localPort == localPort && listenIdx < 0 {
+					listenIdx = i
+				}
+			}
+			i += 1
+		}
+		listenIdx
+	}
+
+	fun HandleTcpIpv4[D](
+		var self,
+		var dev: D,
+		pkt: net_pkt.ParsedPacket,
+		frameLen: I64,
+		nowMs: U64,
+	) where D: NetDevice {
+		if !HasBytes(frameLen, pkt.l4Offset, pkt.l4Len) {
+			self.stats.rxMalformed += 1
+			return
+		}
+		let tcpSlice = self.rxFrame.AsSlice()[pkt.l4Offset..pkt.l4Offset + pkt.l4Len]
+		if !net_pkt.VerifyIpv4TcpChecksum(pkt.ipv4.srcIp, pkt.ipv4.dstIp, tcpSlice) {
+			self.stats.rxBadChecksum += 1
+			return
+		}
+		self.stats.tcpRx += 1
+		let seg = pkt.tcp
+		let connId = self.FindTcpConn(seg.dstPort, pkt.ipv4.srcIp, seg.srcPort)
+		if connId < 0 {
+			if !seg.IsRst() {
+				self.SendRawTcpRst(
+					var dev,
+					pkt.eth.srcMac,
+					pkt.ipv4.srcIp,
+					seg.dstPort,
+					seg.srcPort,
+					seg,
+					pkt.payloadLen,
+				)
+			}
+			return
+		}
+
+		let st = self.tcpConns[connId].state
+
+		// --- LISTEN ---
+		if st == .Listen {
+			if seg.IsRst() {
+				return
+			}
+			if seg.IsAck() {
+				self.SendRawTcpRst(
+					var dev,
+					pkt.eth.srcMac,
+					pkt.ipv4.srcIp,
+					seg.dstPort,
+					seg.srcPort,
+					seg,
+					pkt.payloadLen,
+				)
+				return
+			}
+			if seg.IsSyn() {
+				let iss = self.AllocIss()
+				self.tcpConns[connId].remoteIp = pkt.ipv4.srcIp
+				self.tcpConns[connId].remotePort = seg.srcPort
+				self.tcpConns[connId].irs = seg.seqNum
+				self.tcpConns[connId].rcvNxt = seg.seqNum + 1u32
+				self.tcpConns[connId].iss = iss
+				self.tcpConns[connId].sndUna = iss
+				self.tcpConns[connId].sndNxt = iss + 1u32
+				self.tcpConns[connId].sndWnd = seg.windowSize
+				self.tcpConns[connId].state = .SynRcvd
+				self.tcpConns[connId].ArmTimer(nowMs)
+				_ = self.SendTcpControl(
+					var dev,
+					connId,
+					net_pkt.TCP_FLAG_SYN | net_pkt.TCP_FLAG_ACK,
+					iss,
+					self.tcpConns[connId].rcvNxt,
+					nowMs,
+				)
+			}
+			return
+		}
+
+		// --- SYN_SENT ---
+		if st == .SynSent {
+			if seg.IsAck() {
+				if seg.ackNum != self.tcpConns[connId].sndNxt {
+					if !seg.IsRst() {
+						self.SendRawTcpRst(
+							var dev,
+							pkt.eth.srcMac,
+							pkt.ipv4.srcIp,
+							seg.dstPort,
+							seg.srcPort,
+							seg,
+							pkt.payloadLen,
+						)
+					}
+					return
+				}
+			}
+			if seg.IsRst() {
+				if seg.IsAck() && seg.ackNum == self.tcpConns[connId].sndNxt {
+					self.tcpConns[connId].state = .Closed
+					self.tcpConns[connId].resetByPeer = true
+					self.tcpConns[connId].StopTimer()
+					self.stats.tcpRsts += 1
+				}
+				return
+			}
+			if seg.IsSyn() && seg.IsAck() {
+				self.tcpConns[connId].irs = seg.seqNum
+				self.tcpConns[connId].rcvNxt = seg.seqNum + 1u32
+				self.tcpConns[connId].sndUna = seg.ackNum
+				self.tcpConns[connId].sndWnd = seg.windowSize
+				self.tcpConns[connId].state = .Established
+				self.tcpConns[connId].StopTimer()
+				_ = self.SendTcpControl(
+					var dev,
+					connId,
+					net_pkt.TCP_FLAG_ACK,
+					self.tcpConns[connId].sndNxt,
+					self.tcpConns[connId].rcvNxt,
+					nowMs,
+				)
+			}
+			return
+		}
+
+		// --- Synchronized states (SYN_RCVD, ESTABLISHED, FIN_WAIT_1/2, CLOSE_WAIT, CLOSING, LAST_ACK, TIME_WAIT) ---
+		if seg.IsRst() {
+			let rcvNxt = self.tcpConns[connId].rcvNxt
+			let rcvEnd = rcvNxt + self.tcpConns[connId].rcvWnd as U32 + 1u32
+			if SeqInHalfOpen(seg.seqNum, rcvNxt, rcvEnd) {
+				self.tcpConns[connId].state = .Closed
+				self.tcpConns[connId].resetByPeer = true
+				self.tcpConns[connId].StopTimer()
+				self.stats.tcpRsts += 1
+			}
+			return
+		}
+
+		if st == .SynRcvd && seg.IsSyn() && !seg.IsAck() && seg.seqNum == self.tcpConns[connId].irs {
+			// Retransmitted SYN from peer: resend SYN+ACK.
+			_ = self.SendTcpControl(
+				var dev,
+				connId,
+				net_pkt.TCP_FLAG_SYN | net_pkt.TCP_FLAG_ACK,
+				self.tcpConns[connId].iss,
+				self.tcpConns[connId].rcvNxt,
+				nowMs,
+			)
+			return
+		}
+
+		// Process ACK field.
+		if seg.IsAck() {
+			if st == .SynRcvd {
+				if seg.ackNum == self.tcpConns[connId].sndNxt {
+					self.tcpConns[connId].sndUna = seg.ackNum
+					self.tcpConns[connId].sndWnd = seg.windowSize
+					self.tcpConns[connId].state = .Established
+					self.tcpConns[connId].StopTimer()
+				} else {
+					return
+				}
+			} else if SeqGt(seg.ackNum, self.tcpConns[connId].sndUna) && SeqLe(seg.ackNum, self.tcpConns[connId].sndNxt) {
+				let ackedTotal = (seg.ackNum - self.tcpConns[connId].sndUna) as I64
+				let dataAcked = if ackedTotal < self.tcpConns[connId].txLen {
+					ackedTotal
+				} else {
+					self.tcpConns[connId].txLen
+				}
+				self.tcpConns[connId].PopTx(dataAcked)
+				self.tcpConns[connId].sndUna = seg.ackNum
+				self.tcpConns[connId].sndWnd = seg.windowSize
+
+				if self.tcpConns[connId].sndUna == self.tcpConns[connId].sndNxt {
+					self.tcpConns[connId].StopTimer()
+				} else {
+					self.tcpConns[connId].ResetTimer(nowMs)
+				}
+
+				// Check if our FIN was just acknowledged.
+				if self.tcpConns[connId].finSent &&
+						SeqGt(self.tcpConns[connId].sndUna, self.tcpConns[connId].finSeq) {
+					if self.tcpConns[connId].state == .FinWait1 {
+						self.tcpConns[connId].state = .FinWait2
+					} else if self.tcpConns[connId].state == .Closing {
+						self.tcpConns[connId].state = .TimeWait
+						self.tcpConns[connId].timeWaitDeadlineMs = nowMs + TCP_TIME_WAIT_MS
+					} else if self.tcpConns[connId].state == .LastAck {
+						self.tcpConns[connId].state = .Closed
+						self.tcpConns[connId].StopTimer()
+						return
+					}
+				}
+			} else {
+				self.tcpConns[connId].sndWnd = seg.windowSize
+			}
+		}
+
+		// Process payload bytes (strict in-order / overlap-trimmed acceptance).
+		var needAck = false
+		let payLen = pkt.payloadLen
+		if payLen > 0 {
+			let rcvNxt = self.tcpConns[connId].rcvNxt
+			let segEnd = seg.seqNum + payLen as U32
+			if SeqLe(seg.seqNum, rcvNxt) && SeqGt(segEnd, rcvNxt) {
+				let skip = (rcvNxt - seg.seqNum) as I64
+				let fresh = payLen - skip
+				let paySlice = self.rxFrame.AsSlice()[pkt.payloadOffset + skip..pkt.payloadOffset + skip + fresh]
+				let accepted = self.tcpConns[connId].PushRx(paySlice)
+				self.tcpConns[connId].rcvNxt = rcvNxt + accepted as U32
+				needAck = true
+			} else {
+				// Out-of-order or duplicate segment: reply with duplicate ACK for rcvNxt.
+				needAck = true
+			}
+		}
+
+		// Process FIN flag when aligned with rcvNxt.
+		if seg.IsFin() {
+			let finPos = seg.seqNum + payLen as U32
+			if finPos == self.tcpConns[connId].rcvNxt {
+				self.tcpConns[connId].rcvNxt = finPos + 1u32
+				needAck = true
+				let curSt = self.tcpConns[connId].state
+				if curSt == .Established || curSt == .SynRcvd {
+					self.tcpConns[connId].state = .CloseWait
+				} else if curSt == .FinWait1 {
+					if self.tcpConns[connId].finSent &&
+							SeqGt(self.tcpConns[connId].sndUna, self.tcpConns[connId].finSeq) {
+						self.tcpConns[connId].state = .TimeWait
+						self.tcpConns[connId].timeWaitDeadlineMs = nowMs + TCP_TIME_WAIT_MS
+					} else {
+						self.tcpConns[connId].state = .Closing
+					}
+				} else if curSt == .FinWait2 {
+					self.tcpConns[connId].state = .TimeWait
+					self.tcpConns[connId].timeWaitDeadlineMs = nowMs + TCP_TIME_WAIT_MS
+				} else if curSt == .TimeWait {
+					self.tcpConns[connId].timeWaitDeadlineMs = nowMs + TCP_TIME_WAIT_MS
+				}
+			} else {
+				needAck = true
+			}
+		}
+
+		if needAck {
+			_ = self.SendTcpControl(
+				var dev,
+				connId,
+				net_pkt.TCP_FLAG_ACK,
+				self.tcpConns[connId].sndNxt,
+				self.tcpConns[connId].rcvNxt,
+				nowMs,
+			)
+		}
+
+		// Flush any queued outbound data or FIN unblocked by the ACK/window update.
+		let afterSt = self.tcpConns[connId].state
+		if afterSt == .Established || afterSt == .CloseWait || afterSt == .FinWait1 || afterSt == .LastAck {
+			_ = self.FlushTcpTx(var dev, connId, nowMs)
+		}
+	}
+
+	fun TickTcpTimers[D](var self, var dev: D, nowMs: U64) where D: NetDevice {
+		var i: I64 = 0
+		for i < MAX_TCP_CONNS {
+			if !self.tcpConns[i].inUse {
+				i += 1
+				continue
+			}
+			let st = self.tcpConns[i].state
+			if st == .TimeWait && nowMs >= self.tcpConns[i].timeWaitDeadlineMs {
+				self.tcpConns[i].state = .Closed
+				self.tcpConns[i].StopTimer()
+				i += 1
+				continue
+			}
+			if self.tcpConns[i].timerActive && nowMs >= self.tcpConns[i].rtoDeadlineMs {
+				if self.tcpConns[i].retries >= TCP_MAX_RETRIES {
+					self.tcpConns[i].state = .Closed
+					self.tcpConns[i].StopTimer()
+					i += 1
+					continue
+				}
+				self.tcpConns[i].retries += 1u8
+				self.tcpConns[i].retransmitCount += 1
+				self.stats.tcpRetransmits += 1
+				let nextRto = self.tcpConns[i].rtoMs * 2u64
+				self.tcpConns[i].rtoMs = if nextRto > TCP_MAX_RTO_MS {
+					TCP_MAX_RTO_MS
+				} else {
+					nextRto
+				}
+				self.tcpConns[i].rtoDeadlineMs = nowMs + self.tcpConns[i].rtoMs
+
+				if st == .SynSent {
+					_ = self.SendTcpControl(var dev, i, net_pkt.TCP_FLAG_SYN, self.tcpConns[i].iss, 0u32, nowMs)
+				} else if st == .SynRcvd {
+					_ = self.SendTcpControl(
+						var dev,
+						i,
+						net_pkt.TCP_FLAG_SYN | net_pkt.TCP_FLAG_ACK,
+						self.tcpConns[i].iss,
+						self.tcpConns[i].rcvNxt,
+						nowMs,
+					)
+				} else if self.tcpConns[i].txLen > 0 {
+					let isZeroWndProbe = self.tcpConns[i].txSentLen == 0
+					var segLen = if isZeroWndProbe {
+						1
+					} else {
+						self.tcpConns[i].txSentLen
+					}
+					let mss = self.tcpConns[i].mss as I64
+					if segLen > mss {
+						segLen = mss
+					}
+					if segLen > self.tcpConns[i].txLen {
+						segLen = self.tcpConns[i].txLen
+					}
+					let flags = if segLen == self.tcpConns[i].txLen && !isZeroWndProbe {
+						net_pkt.TCP_FLAG_ACK | net_pkt.TCP_FLAG_PSH
+					} else {
+						net_pkt.TCP_FLAG_ACK
+					}
+					_ = self.SendTcpDataSegment(var dev, i, 0, segLen, self.tcpConns[i].sndUna, flags, nowMs)
+					if isZeroWndProbe {
+						self.tcpConns[i].txSentLen = segLen
+						let probeEnd = self.tcpConns[i].sndUna + segLen as U32
+						if SeqGt(probeEnd, self.tcpConns[i].sndNxt) {
+							self.tcpConns[i].sndNxt = probeEnd
+						}
+					}
+				} else if self.tcpConns[i].finSent {
+					_ = self.SendTcpControl(
+						var dev,
+						i,
+						net_pkt.TCP_FLAG_FIN | net_pkt.TCP_FLAG_ACK,
+						self.tcpConns[i].finSeq,
+						self.tcpConns[i].rcvNxt,
+						nowMs,
+					)
+				}
+			}
+			i += 1
+		}
+	}
+}

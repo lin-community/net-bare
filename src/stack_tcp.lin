@@ -1,0 +1,466 @@
+//! RFC 9293 TCP socket public API and outbound segment transmission for `NetStack`.
+@file:NoGC
+
+import net_pkt
+
+def NetStack {
+	/// Opens a passive listening TCP socket on `port`, returning `connId`.
+	pub fun TcpListen(var self, port: U16) -> I64 ! NetError {
+		if port == 0u16 {
+			return .Err(NewNetError(.InvalidInput, "net-bare: TCP listen port must be non-zero"))
+		}
+		var freeIdx: I64 = -1
+		var i: I64 = 0
+		for i < MAX_TCP_CONNS {
+			if self.tcpConns[i].inUse {
+				if self.tcpConns[i].state == .Listen && self.tcpConns[i].localPort == port {
+					return .Err(NewNetError(.AddrInUse, "net-bare: TCP port already listening"))
+				}
+			} else if freeIdx < 0 {
+				freeIdx = i
+			}
+			i += 1
+		}
+		if freeIdx < 0 {
+			return .Err(NewNetError(.NoResources, "net-bare: no free TCP connection slots"))
+		}
+		var c = TcpConn.Empty()
+		c.inUse = true
+		c.state = .Listen
+		c.localPort = port
+		self.tcpConns[freeIdx] = c
+		.Ok(freeIdx)
+	}
+
+	/// Initiates an active TCP connection to `(dstIp, dstPort)` by sending SYN, returning `connId`.
+	pub fun TcpConnect[D](
+		var self,
+		var dev: D,
+		dstIp: Array[U8, 4],
+		dstPort: U16,
+		nowMs: U64,
+	) -> I64 ! NetError where D: NetDevice {
+		if dstPort == 0u16 {
+			return .Err(NewNetError(.InvalidInput, "net-bare: TCP dstPort must be non-zero"))
+		}
+		let nextHop = self.NextHopIpv4(dstIp)
+		if self.ResolveArp(nextHop, nowMs) == .None {
+			return .Err(NewNetError(.ArpUnresolved, "net-bare: ARP entry missing for TCP destination"))
+		}
+		var freeIdx: I64 = -1
+		var i: I64 = 0
+		for i < MAX_TCP_CONNS {
+			if !self.tcpConns[i].inUse {
+				freeIdx = i
+				break
+			}
+			i += 1
+		}
+		if freeIdx < 0 {
+			return .Err(NewNetError(.NoResources, "net-bare: no free TCP connection slots"))
+		}
+		let iss = self.AllocIss()
+		let devMss = dev.Mtu() - net_pkt.IPV4_MIN_HEADER_LEN - net_pkt.TCP_MIN_HEADER_LEN
+		let mss = if devMss < 536 {
+			536u16
+		} else if devMss > DEFAULT_TCP_MSS as I64 {
+			DEFAULT_TCP_MSS
+		} else {
+			devMss as U16
+		}
+		var c = TcpConn.Empty()
+		c.inUse = true
+		c.state = .SynSent
+		c.localPort = self.AllocEphemeralPort()
+		c.remoteIp = dstIp
+		c.remotePort = dstPort
+		c.iss = iss
+		c.sndUna = iss
+		c.sndNxt = iss + 1u32
+		c.mss = mss
+		c.ArmTimer(nowMs)
+		self.tcpConns[freeIdx] = c
+		try self.SendTcpControl(var dev, freeIdx, net_pkt.TCP_FLAG_SYN, iss, 0u32, nowMs)
+		.Ok(freeIdx)
+	}
+
+	/// Queues `data` onto an established TCP connection and flushes segments immediately.
+	pub fun TcpSend[D](
+		var self,
+		var dev: D,
+		connId: I64,
+		data: Slice[U8],
+		nowMs: U64,
+	) -> I64 ! NetError where D: NetDevice {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return .Err(NewNetError(.InvalidInput, "net-bare: invalid TCP connection id"))
+		}
+		if self.tcpConns[connId].resetByPeer {
+			return .Err(NewNetError(.ConnectionReset, "net-bare: TCP connection reset by peer"))
+		}
+		let st = self.tcpConns[connId].state
+		if st != .Established && st != .CloseWait {
+			return .Err(NewNetError(.InvalidState, "net-bare: TCP connection is not open for sending"))
+		}
+		if self.tcpConns[connId].finQueued {
+			return .Err(NewNetError(.Closed, "net-bare: TCP send side already closed"))
+		}
+		let queued = self.tcpConns[connId].PushTx(data)
+		try self.FlushTcpTx(var dev, connId, nowMs)
+		.Ok(queued)
+	}
+
+	/// Reads up to `dst.Len()` received bytes from `connId` without blocking.
+	pub fun TcpRecv(var self, connId: I64, dst: Slice[U8]) -> I64 ! NetError {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return .Err(NewNetError(.InvalidInput, "net-bare: invalid TCP connection id"))
+		}
+		if self.tcpConns[connId].rxLen == 0 {
+			if self.tcpConns[connId].resetByPeer {
+				return .Err(NewNetError(.ConnectionReset, "net-bare: TCP connection reset by peer"))
+			}
+			return .Ok(0)
+		}
+		.Ok(self.tcpConns[connId].PopRx(dst))
+	}
+
+	/// Initiates graceful TCP FIN close on `connId`.
+	pub fun TcpClose[D](var self, var dev: D, connId: I64, nowMs: U64) -> Unit ! NetError where D: NetDevice {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return .Err(NewNetError(.InvalidInput, "net-bare: invalid TCP connection id"))
+		}
+		let st = self.tcpConns[connId].state
+		if st == .Closed || st == .Listen || st == .SynSent {
+			self.tcpConns[connId].state = .Closed
+			self.tcpConns[connId].StopTimer()
+			return .Ok(.())
+		}
+		if st == .Established || st == .SynRcvd {
+			self.tcpConns[connId].finQueued = true
+			self.tcpConns[connId].state = .FinWait1
+			return self.FlushTcpTx(var dev, connId, nowMs)
+		}
+		if st == .CloseWait {
+			self.tcpConns[connId].finQueued = true
+			self.tcpConns[connId].state = .LastAck
+			return self.FlushTcpTx(var dev, connId, nowMs)
+		}
+		.Ok(.())
+	}
+
+	/// Sends an immediate TCP RST to abort `connId`.
+	pub fun TcpAbort[D](var self, var dev: D, connId: I64, nowMs: U64) -> Unit ! NetError where D: NetDevice {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return .Err(NewNetError(.InvalidInput, "net-bare: invalid TCP connection id"))
+		}
+		let seq = self.tcpConns[connId].sndNxt
+		let ack = self.tcpConns[connId].rcvNxt
+		let st = self.tcpConns[connId].state
+		if st != .Closed && st != .Listen {
+			_ = self.SendTcpControl(var dev, connId, net_pkt.TCP_FLAG_RST | net_pkt.TCP_FLAG_ACK, seq, ack, nowMs)
+			self.stats.tcpRsts += 1
+		}
+		self.tcpConns[connId].state = .Closed
+		self.tcpConns[connId].StopTimer()
+		.Ok(.())
+	}
+
+	/// Returns the current RFC 9293 `TcpState` of `connId`.
+	pub fun TcpStateOf(self, connId: I64) -> TcpState ! NetError {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return .Err(NewNetError(.InvalidInput, "net-bare: invalid TCP connection id"))
+		}
+		.Ok(self.tcpConns[connId].state)
+	}
+
+	/// Returns `true` if `connId` was aborted by a peer RST.
+	pub fun TcpResetByPeer(self, connId: I64) -> Bool {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return false
+		}
+		self.tcpConns[connId].resetByPeer
+	}
+
+	/// Returns total retransmissions triggered on `connId`.
+	pub fun TcpRetransmitCount(self, connId: I64) -> I64 {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return 0
+		}
+		self.tcpConns[connId].retransmitCount
+	}
+
+	/// Returns free bytes available in `connId`'s TX ring buffer (`0` if invalid/full).
+	pub fun TcpTxFree(self, connId: I64) -> I64 {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return 0
+		}
+		TCP_BUF_CAP - self.tcpConns[connId].txLen
+	}
+
+	/// Returns buffered bytes currently queued in `connId`'s TX ring buffer.
+	pub fun TcpTxPending(self, connId: I64) -> I64 {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return 0
+		}
+		self.tcpConns[connId].txLen
+	}
+
+	/// Returns buffered unread bytes currently queued in `connId`'s RX ring buffer.
+	pub fun TcpRxPending(self, connId: I64) -> I64 {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return 0
+		}
+		self.tcpConns[connId].rxLen
+	}
+
+	/// Returns the peer's most recently advertised receive window for `connId`.
+	pub fun TcpSendWindow(self, connId: I64) -> U16 {
+		if connId < 0 || connId >= MAX_TCP_CONNS || !self.tcpConns[connId].inUse {
+			return 0u16
+		}
+		self.tcpConns[connId].sndWnd
+	}
+
+	fun SendTcpControl[D](
+		var self,
+		var dev: D,
+		connId: I64,
+		flags: U8,
+		seq: U32,
+		ack: U32,
+		nowMs: U64,
+	) -> Unit ! NetError where D: NetDevice {
+		let dstIp = self.tcpConns[connId].remoteIp
+		let nextHop = self.NextHopIpv4(dstIp)
+		let dstMac = match self.ResolveArp(nextHop, nowMs) {
+			.Some(m) => m
+			.None => return .Err(NewNetError(.ArpUnresolved, "net-bare: ARP missing for TCP control segment"))
+		}
+		let eth = MakeEthHeader(dstMac, self.cfg.mac, net_pkt.ETHER_TYPE_IPV4)
+		let l2 = match net_pkt.WriteEthernetHeader(eth, self.txFrame.AsSlice()) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		var ipHdr = net_pkt.Ipv4Header.Zero()
+		ipHdr.totalLen = (net_pkt.IPV4_MIN_HEADER_LEN + net_pkt.TCP_MIN_HEADER_LEN) as U16
+		ipHdr.identification = self.AllocIpId()
+		ipHdr.flags = net_pkt.IPV4_FLAG_DF
+		ipHdr.ttl = 64u8
+		ipHdr.protocol = net_pkt.IP_PROTO_TCP
+		ipHdr.srcIp = self.cfg.ipv4
+		ipHdr.dstIp = dstIp
+		let empty: Array[U8, 0] = Array.Zero()
+		let l3 = match net_pkt.WriteIpv4Header(ipHdr, empty.AsSlice(), self.txFrame.AsSlice()[l2..MAX_FRAME_LEN], true) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		var tcpHdr = net_pkt.TcpHeader.Zero()
+		tcpHdr.srcPort = self.tcpConns[connId].localPort
+		tcpHdr.dstPort = self.tcpConns[connId].remotePort
+		tcpHdr.seqNum = seq
+		tcpHdr.ackNum = ack
+		tcpHdr.flags = flags
+		tcpHdr.windowSize = self.tcpConns[connId].rcvWnd
+		let l4 = match net_pkt.WriteTcpPacketIpv4(
+			self.cfg.ipv4,
+			dstIp,
+			tcpHdr,
+			empty.AsSlice(),
+			empty.AsSlice(),
+			self.txFrame.AsSlice()[l2 + l3..MAX_FRAME_LEN],
+			true,
+		) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		let total = l2 + l3 + l4
+		if !dev.SendFrame(self.txFrame.AsSlice()[0..total]) {
+			return .Err(NewNetError(.SendFailed, "net-bare: SendFrame failed for TCP control segment"))
+		}
+		self.stats.txFrames += 1
+		self.stats.tcpTx += 1
+		.Ok(.())
+	}
+
+	fun SendTcpDataSegment[D](
+		var self,
+		var dev: D,
+		connId: I64,
+		txOffset: I64,
+		segLen: I64,
+		seq: U32,
+		flags: U8,
+		nowMs: U64,
+	) -> Unit ! NetError where D: NetDevice {
+		let dstIp = self.tcpConns[connId].remoteIp
+		let nextHop = self.NextHopIpv4(dstIp)
+		let dstMac = match self.ResolveArp(nextHop, nowMs) {
+			.Some(m) => m
+			.None => return .Err(NewNetError(.ArpUnresolved, "net-bare: ARP missing for TCP data segment"))
+		}
+		let n = self.tcpConns[connId].PeekTx(txOffset, segLen, self.tcpPayloadScratch.AsSlice())
+		let eth = MakeEthHeader(dstMac, self.cfg.mac, net_pkt.ETHER_TYPE_IPV4)
+		let l2 = match net_pkt.WriteEthernetHeader(eth, self.txFrame.AsSlice()) {
+			.Ok(n2) => n2
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		var ipHdr = net_pkt.Ipv4Header.Zero()
+		ipHdr.totalLen = (net_pkt.IPV4_MIN_HEADER_LEN + net_pkt.TCP_MIN_HEADER_LEN + n) as U16
+		ipHdr.identification = self.AllocIpId()
+		ipHdr.flags = net_pkt.IPV4_FLAG_DF
+		ipHdr.ttl = 64u8
+		ipHdr.protocol = net_pkt.IP_PROTO_TCP
+		ipHdr.srcIp = self.cfg.ipv4
+		ipHdr.dstIp = dstIp
+		let empty: Array[U8, 0] = Array.Zero()
+		let l3 = match net_pkt.WriteIpv4Header(ipHdr, empty.AsSlice(), self.txFrame.AsSlice()[l2..MAX_FRAME_LEN], true) {
+			.Ok(n3) => n3
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		var tcpHdr = net_pkt.TcpHeader.Zero()
+		tcpHdr.srcPort = self.tcpConns[connId].localPort
+		tcpHdr.dstPort = self.tcpConns[connId].remotePort
+		tcpHdr.seqNum = seq
+		tcpHdr.ackNum = self.tcpConns[connId].rcvNxt
+		tcpHdr.flags = flags
+		tcpHdr.windowSize = self.tcpConns[connId].rcvWnd
+		let l4 = match net_pkt.WriteTcpPacketIpv4(
+			self.cfg.ipv4,
+			dstIp,
+			tcpHdr,
+			empty.AsSlice(),
+			self.tcpPayloadScratch.AsSlice()[0..n],
+			self.txFrame.AsSlice()[l2 + l3..MAX_FRAME_LEN],
+			true,
+		) {
+			.Ok(n4) => n4
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		let total = l2 + l3 + l4
+		if !dev.SendFrame(self.txFrame.AsSlice()[0..total]) {
+			return .Err(NewNetError(.SendFailed, "net-bare: SendFrame failed for TCP data segment"))
+		}
+		self.stats.txFrames += 1
+		self.stats.tcpTx += 1
+		.Ok(.())
+	}
+
+	fun FlushTcpTx[D](var self, var dev: D, connId: I64, nowMs: U64) -> Unit ! NetError where D: NetDevice {
+		let devMss = dev.Mtu() - net_pkt.IPV4_MIN_HEADER_LEN - net_pkt.TCP_MIN_HEADER_LEN
+		var maxSeg = self.tcpConns[connId].mss as I64
+		if devMss < maxSeg {
+			maxSeg = devMss
+		}
+		if maxSeg > 1460 {
+			maxSeg = 1460
+		}
+		if maxSeg <= 0 {
+			maxSeg = 536
+		}
+
+		for self.tcpConns[connId].txSentLen < self.tcpConns[connId].txLen {
+			let peerWnd = self.tcpConns[connId].sndWnd as I64
+			let availWnd = peerWnd - self.tcpConns[connId].txSentLen
+			if availWnd <= 0 {
+				// Peer window is closed; arm persist/retransmit timer to probe once window reopens.
+				self.tcpConns[connId].ArmTimer(nowMs)
+				break
+			}
+			let unsent = self.tcpConns[connId].txLen - self.tcpConns[connId].txSentLen
+			var chunk = if unsent < availWnd { unsent } else { availWnd }
+			if chunk > maxSeg {
+				chunk = maxSeg
+			}
+			let txOff = self.tcpConns[connId].txSentLen
+			let segSeq = self.tcpConns[connId].sndUna + txOff as U32
+			let flags = if txOff + chunk == self.tcpConns[connId].txLen {
+				net_pkt.TCP_FLAG_ACK | net_pkt.TCP_FLAG_PSH
+			} else {
+				net_pkt.TCP_FLAG_ACK
+			}
+			try self.SendTcpDataSegment(var dev, connId, txOff, chunk, segSeq, flags, nowMs)
+			self.tcpConns[connId].txSentLen += chunk
+			let endSeq = segSeq + chunk as U32
+			if SeqGt(endSeq, self.tcpConns[connId].sndNxt) {
+				self.tcpConns[connId].sndNxt = endSeq
+			}
+			self.tcpConns[connId].ArmTimer(nowMs)
+		}
+
+		// Send queued FIN once all buffered TX bytes have been sent at least once.
+		if self.tcpConns[connId].finQueued && !self.tcpConns[connId].finSent &&
+				self.tcpConns[connId].txSentLen == self.tcpConns[connId].txLen {
+			let finSeq = self.tcpConns[connId].sndNxt
+			let ack = self.tcpConns[connId].rcvNxt
+			try self.SendTcpControl(var dev, connId, net_pkt.TCP_FLAG_FIN | net_pkt.TCP_FLAG_ACK, finSeq, ack, nowMs)
+			self.tcpConns[connId].finSeq = finSeq
+			self.tcpConns[connId].sndNxt = finSeq + 1u32
+			self.tcpConns[connId].finSent = true
+			self.tcpConns[connId].ArmTimer(nowMs)
+		}
+		.Ok(.())
+	}
+
+	fun SendRawTcpRst[D](
+		var self,
+		var dev: D,
+		dstMac: Array[U8, 6],
+		dstIp: Array[U8, 4],
+		srcPort: U16,
+		dstPort: U16,
+		seg: net_pkt.TcpHeader,
+		payloadLen: I64,
+	) where D: NetDevice {
+		var flags = net_pkt.TCP_FLAG_RST
+		var seq: U32 = 0u32
+		var ack: U32 = 0u32
+		if seg.IsAck() {
+			seq = seg.ackNum
+		} else {
+			flags = net_pkt.TCP_FLAG_RST | net_pkt.TCP_FLAG_ACK
+			let synFin = (if seg.IsSyn() { 1u32 } else { 0u32 }) + (if seg.IsFin() { 1u32 } else { 0u32 })
+			ack = seg.seqNum + payloadLen as U32 + synFin
+		}
+		let eth = MakeEthHeader(dstMac, self.cfg.mac, net_pkt.ETHER_TYPE_IPV4)
+		let l2 = match net_pkt.WriteEthernetHeader(eth, self.txFrame.AsSlice()) {
+			.Ok(n) => n
+			.Err(_) => return
+		}
+		var ipHdr = net_pkt.Ipv4Header.Zero()
+		ipHdr.totalLen = (net_pkt.IPV4_MIN_HEADER_LEN + net_pkt.TCP_MIN_HEADER_LEN) as U16
+		ipHdr.identification = self.AllocIpId()
+		ipHdr.ttl = 64u8
+		ipHdr.protocol = net_pkt.IP_PROTO_TCP
+		ipHdr.srcIp = self.cfg.ipv4
+		ipHdr.dstIp = dstIp
+		let empty: Array[U8, 0] = Array.Zero()
+		let l3 = match net_pkt.WriteIpv4Header(ipHdr, empty.AsSlice(), self.txFrame.AsSlice()[l2..MAX_FRAME_LEN], true) {
+			.Ok(n) => n
+			.Err(_) => return
+		}
+		var tcpHdr = net_pkt.TcpHeader.Zero()
+		tcpHdr.srcPort = srcPort
+		tcpHdr.dstPort = dstPort
+		tcpHdr.seqNum = seq
+		tcpHdr.ackNum = ack
+		tcpHdr.flags = flags
+		tcpHdr.windowSize = 0u16
+		let l4 = match net_pkt.WriteTcpPacketIpv4(
+			self.cfg.ipv4,
+			dstIp,
+			tcpHdr,
+			empty.AsSlice(),
+			empty.AsSlice(),
+			self.txFrame.AsSlice()[l2 + l3..MAX_FRAME_LEN],
+			true,
+		) {
+			.Ok(n) => n
+			.Err(_) => return
+		}
+		if dev.SendFrame(self.txFrame.AsSlice()[0..l2 + l3 + l4]) {
+			self.stats.txFrames += 1
+			self.stats.tcpTx += 1
+			self.stats.tcpRsts += 1
+		}
+	}
+}

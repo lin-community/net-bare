@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Zero-GC, 100% safe pure-Lin bare-metal zero-heap TCP/IP network stack built directly on `lin-community/net-pkt` and `lin-community/bytes`. Compiles cleanly across freestanding `--bare` (`aarch64-none`, `riscv64-none`), `native`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`, and `js-none`. Requires Lin `>=0.22.0-rc.1`.
+Zero-GC, 100% safe pure-Lin bare-metal zero-heap TCP/IP network stack built directly on `lin-community/net-pkt` and `lin-community/bytes`. Compiles cleanly across freestanding `--bare` (`aarch64-none`, `riscv64-none`), `native`, `x86_64-linux`, `x86_64-windows`, `wasm32-wasi`, and `js-none`. Requires Lin `>=0.22.0`.
 
 ## Architecture & Zero-Duplication Layering
 
@@ -15,14 +15,17 @@ Zero-GC, 100% safe pure-Lin bare-metal zero-heap TCP/IP network stack built dire
 - **Fixed-Capacity ARP & NDP Caches (`src/arp.lin`, `@file:NoGC`)**:
   - 16-entry IPv4 ARP cache with deterministic TTL aging and LRU eviction.
   - 8-entry IPv6 Neighbor Discovery cache updated from Neighbor Solicitation / Advertisement frames.
-- **IPv4, IPv6, ICMPv4 & ICMPv6 (`src/stack.lin`, `@file:NoGC`)**:
+- **IPv4, IPv6, ICMPv4 & ICMPv6 (`src/stack.lin`, `src/stack_ipv4.lin`, `src/stack_ipv6.lin`, `@file:NoGC`)**:
   - Automatic ARP request/reply handling, ICMPv4 Echo Request/Reply (ping), IPv6 ICMPv6 Neighbor Solicitation/Advertisement, and ICMPv6 Echo Request/Reply.
   - Strict bounds and checksum verification (`VerifyIpv4HeaderChecksum`, `VerifyIcmpv4Checksum`, `VerifyIpv4UdpChecksum`, `VerifyIpv4TcpChecksum`, `VerifyIcmpv6Checksum`) rejecting truncated or corrupted frames without panicking.
-- **UDP Sockets (`src/stack.lin`, `@file:NoGC`)**:
-  - Fixed-capacity zero-heap socket table (`UdpBind`, `UdpSendTo`, `UdpRecvFrom`, `UdpClose`).
-- **RFC 9293 Simplified TCP State Machine (`src/tcp.lin` + `src/stack.lin`, `@file:NoGC`)**:
+- **UDP Sockets (`src/stack_udp.lin`, `@file:NoGC`)**:
+  - Fixed-capacity zero-heap socket table (`UdpBind`, `UdpSendTo`, `UdpRecvFrom`, `UdpClose`, `UdpIsOpen`, `UdpLocalPort`, `UdpRxPending`).
+- **RFC 9293 Simplified TCP State Machine (`src/tcp.lin` + `src/stack_tcp.lin` + `src/stack_tcp_rx.lin`, `@file:NoGC`)**:
   - Full state lifecycle: `Closed`, `Listen`, `SynSent`, `SynRcvd`, `Established`, `FinWait1`, `FinWait2`, `CloseWait`, `Closing`, `LastAck`, `TimeWait`.
-  - Fixed 4 KiB per-connection RX/TX ring buffers, sliding window flow control, modular 32-bit sequence/ack wraparound arithmetic, exponential-backoff retransmit timer, duplicate/overlap trimming, and RFC-compliant RST generation & handling.
+  - Fixed 4 KiB per-connection RX/TX ring buffers, sliding window flow control with zero-window probing, modular 32-bit sequence/ack wraparound arithmetic, exponential-backoff retransmit timer, duplicate/overlap trimming, and RFC-compliant RST generation & handling.
+- **PAL-47 Readiness Poll & Non-Blocking Deadline Primitives (`src/poll.lin`, `src/pal_net.lin`, `@file:NoGC`)**:
+  - Multi-socket readiness polling (`POLL_READABLE`, `POLL_WRITABLE`, `POLL_ERR`, `POLL_HUP`, `PollEntry`, `PollReady`, `PollSockets`, `lin_pal_net_poll`, `lin_pal_net_poll_ready`, `lin_pal_net_socket_events`) across TCP and UDP sockets.
+  - Monotonic deadline/timeout state helpers (`NetDeadline`, `SocketTimeouts`, `NetIoStatus`, `NetIoResult`, `UdpRecvResult`, `lin_pal_net_deadline_*`) and non-blocking `lin_pal_net_tcp_*` / `lin_pal_net_udp_*` primitives.
 - **DHCPv4 Codec (`src/dhcp.lin`, `@file:NoGC`)**:
   - Zero-heap Discover / Offer / Request / Ack encoder and bounds-checked TLV decoder (`EncodeDhcpv4`, `DecodeDhcpv4`, `SendDhcpDiscover`).
 
@@ -30,7 +33,7 @@ Zero-GC, 100% safe pure-Lin bare-metal zero-heap TCP/IP network stack built dire
 
 ```toml
 [dependencies]
-net_bare = { pkg = "lin-community/net-bare", version = "^0.1.1" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.2.0" }
 ```
 
 ```lin

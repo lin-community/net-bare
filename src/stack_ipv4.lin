@@ -1,0 +1,258 @@
+//! ARP, IPv4, ICMPv4, and DHCPv4 transmit/receive handlers for `NetStack`.
+@file:NoGC
+
+import net_pkt
+
+def NetStack {
+	/// Broadcasts an Ethernet ARP Request for `targetIp` via `net_pkt`.
+	pub fun SendArpRequest[D](var self, var dev: D, targetIp: Array[U8, 4]) -> Unit ! NetError where D: NetDevice {
+		let eth = MakeEthHeader(BroadcastMac(), self.cfg.mac, net_pkt.ETHER_TYPE_ARP)
+		let l2 = match net_pkt.WriteEthernetHeader(eth, self.txFrame.AsSlice()) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		let arpPkt = net_pkt.ArpPacket.Request(self.cfg.mac, self.cfg.ipv4, targetIp)
+		let l3 = match net_pkt.WriteArpPacket(arpPkt, self.txFrame.AsSlice()[l2..MAX_FRAME_LEN]) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		let total = l2 + l3
+		if !dev.SendFrame(self.txFrame.AsSlice()[0..total]) {
+			return .Err(NewNetError(.SendFailed, "net-bare: NetDevice.SendFrame failed for ARP request"))
+		}
+		self.stats.txFrames += 1
+		.Ok(.())
+	}
+
+	fun SendArpReply[D](
+		var self,
+		var dev: D,
+		targetMac: Array[U8, 6],
+		targetIp: Array[U8, 4],
+	) -> Unit ! NetError where D: NetDevice {
+		let eth = MakeEthHeader(targetMac, self.cfg.mac, net_pkt.ETHER_TYPE_ARP)
+		let l2 = match net_pkt.WriteEthernetHeader(eth, self.txFrame.AsSlice()) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		let arpPkt = net_pkt.ArpPacket.Reply(self.cfg.mac, self.cfg.ipv4, targetMac, targetIp)
+		let l3 = match net_pkt.WriteArpPacket(arpPkt, self.txFrame.AsSlice()[l2..MAX_FRAME_LEN]) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		let total = l2 + l3
+		if !dev.SendFrame(self.txFrame.AsSlice()[0..total]) {
+			return .Err(NewNetError(.SendFailed, "net-bare: NetDevice.SendFrame failed for ARP reply"))
+		}
+		self.stats.txFrames += 1
+		self.stats.arpReplies += 1
+		.Ok(.())
+	}
+
+	/// Sends an ICMPv4 Echo Request to `dstIp`. Requires `dstIp` (or gateway) in the ARP cache.
+	pub fun SendIcmpEchoRequest[D](
+		var self,
+		var dev: D,
+		dstIp: Array[U8, 4],
+		id: U16,
+		seq: U16,
+		payload: Slice[U8],
+		nowMs: U64,
+	) -> Unit ! NetError where D: NetDevice {
+		let nextHop = self.NextHopIpv4(dstIp)
+		let dstMac = match self.ResolveArp(nextHop, nowMs) {
+			.Some(m) => m
+			.None => return .Err(NewNetError(.ArpUnresolved, "net-bare: ARP entry missing for ICMP destination"))
+		}
+		let maxPay = dev.Mtu() - net_pkt.IPV4_MIN_HEADER_LEN - net_pkt.ICMP_HEADER_LEN
+		if payload.Len() > maxPay {
+			return .Err(NewNetError(.InvalidInput, "net-bare: ICMP payload exceeds MTU"))
+		}
+		let eth = MakeEthHeader(dstMac, self.cfg.mac, net_pkt.ETHER_TYPE_IPV4)
+		let l2 = match net_pkt.WriteEthernetHeader(eth, self.txFrame.AsSlice()) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		var ipHdr = net_pkt.Ipv4Header.Zero()
+		ipHdr.totalLen = (net_pkt.IPV4_MIN_HEADER_LEN + net_pkt.ICMP_HEADER_LEN + payload.Len()) as U16
+		ipHdr.identification = self.AllocIpId()
+		ipHdr.flags = net_pkt.IPV4_FLAG_DF
+		ipHdr.ttl = 64u8
+		ipHdr.protocol = net_pkt.IP_PROTO_ICMP
+		ipHdr.srcIp = self.cfg.ipv4
+		ipHdr.dstIp = dstIp
+		let emptyOpts: Array[U8, 0] = Array.Zero()
+		let l3 = match net_pkt.WriteIpv4Header(ipHdr, emptyOpts.AsSlice(), self.txFrame.AsSlice()[l2..MAX_FRAME_LEN], true) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		let icmpHdr = net_pkt.Icmpv4Header.Echo(net_pkt.ICMP_TYPE_ECHO_REQUEST, id, seq)
+		let l4 = match net_pkt.WriteIcmpv4Packet(icmpHdr, payload, self.txFrame.AsSlice()[l2 + l3..MAX_FRAME_LEN], true) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		let total = l2 + l3 + l4
+		if !dev.SendFrame(self.txFrame.AsSlice()[0..total]) {
+			return .Err(NewNetError(.SendFailed, "net-bare: SendFrame failed for ICMP echo request"))
+		}
+		self.stats.txFrames += 1
+		.Ok(.())
+	}
+
+	/// Pops the most recently received ICMPv4 Echo Reply, if any.
+	pub fun TakeIcmpEchoReply(var self) -> ?IcmpEchoReply {
+		if !self.hasIcmpReply {
+			return .None
+		}
+		self.hasIcmpReply = false
+		.Some(self.lastIcmpReply)
+	}
+
+	/// Broadcasts a DHCPv4 DISCOVER packet (`0.0.0.0:68 -> 255.255.255.255:67`) over Ethernet.
+	pub fun SendDhcpDiscover[D](var self, var dev: D, xid: U32) -> Unit ! NetError where D: NetDevice {
+		var dhcpBuf: Array[U8, 320] = Array.Zero()
+		let pkt = DhcpPacket.Discover(xid, self.cfg.mac)
+		let dLen = try EncodeDhcpv4(pkt, dhcpBuf.AsSlice())
+		let srcIp = MakeIpv4(0u8, 0u8, 0u8, 0u8)
+		let dstIp = BroadcastIpv4()
+		let eth = MakeEthHeader(BroadcastMac(), self.cfg.mac, net_pkt.ETHER_TYPE_IPV4)
+		let l2 = match net_pkt.WriteEthernetHeader(eth, self.txFrame.AsSlice()) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		var ipHdr = net_pkt.Ipv4Header.Zero()
+		ipHdr.totalLen = (net_pkt.IPV4_MIN_HEADER_LEN + net_pkt.UDP_HEADER_LEN + dLen) as U16
+		ipHdr.identification = self.AllocIpId()
+		ipHdr.ttl = 64u8
+		ipHdr.protocol = net_pkt.IP_PROTO_UDP
+		ipHdr.srcIp = srcIp
+		ipHdr.dstIp = dstIp
+		let emptyOpts: Array[U8, 0] = Array.Zero()
+		let l3 = match net_pkt.WriteIpv4Header(ipHdr, emptyOpts.AsSlice(), self.txFrame.AsSlice()[l2..MAX_FRAME_LEN], true) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		let l4 = match net_pkt.WriteUdpPacketIpv4(
+			srcIp,
+			dstIp,
+			DHCP_CLIENT_PORT,
+			DHCP_SERVER_PORT,
+			dhcpBuf.AsSlice()[0..dLen],
+			self.txFrame.AsSlice()[l2 + l3..MAX_FRAME_LEN],
+			true,
+		) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		let total = l2 + l3 + l4
+		if !dev.SendFrame(self.txFrame.AsSlice()[0..total]) {
+			return .Err(NewNetError(.SendFailed, "net-bare: SendFrame failed for DHCP DISCOVER"))
+		}
+		self.stats.txFrames += 1
+		self.stats.udpTx += 1
+		.Ok(.())
+	}
+
+	fun HandleArp[D](var self, var dev: D, arp: net_pkt.ArpPacket, nowMs: U64) where D: NetDevice {
+		self.arp.Insert(arp.senderIp, arp.senderMac, nowMs)
+		if arp.operation == net_pkt.ARP_OP_REQUEST {
+			self.stats.arpRequests += 1
+			if Ipv4Eq(arp.targetIp, self.cfg.ipv4) {
+				_ = self.SendArpReply(var dev, arp.senderMac, arp.senderIp)
+			}
+		} else if arp.operation == net_pkt.ARP_OP_REPLY {
+			self.stats.arpReplies += 1
+		}
+	}
+
+	fun HandleIpv4[D](var self, var dev: D, pkt: net_pkt.ParsedPacket, frameLen: I64, nowMs: U64) where D: NetDevice {
+		let ipHdrEnd = pkt.l3Offset + pkt.ipv4.headerLen
+		if !HasBytes(frameLen, pkt.l3Offset, pkt.ipv4.headerLen) ||
+				!net_pkt.VerifyIpv4HeaderChecksum(self.rxFrame.AsSlice()[pkt.l3Offset..ipHdrEnd]) {
+			self.stats.rxBadChecksum += 1
+			return
+		}
+		// Reject fragmented IPv4 packets in the minimal bare-metal core.
+		if pkt.ipv4.IsFragmented() {
+			self.stats.rxMalformed += 1
+			return
+		}
+		// Accept packets addressed to our IPv4 or broadcast.
+		if !Ipv4Eq(pkt.ipv4.dstIp, self.cfg.ipv4) && !IsBroadcastIpv4(pkt.ipv4.dstIp) {
+			return
+		}
+		// Learn sender MAC -> IPv4 from valid unicast packets.
+		if !IsBroadcastIpv4(pkt.ipv4.srcIp) {
+			self.arp.Insert(pkt.ipv4.srcIp, pkt.eth.srcMac, nowMs)
+		}
+
+		if pkt.l4Kind == .Icmpv4 {
+			self.HandleIcmpv4(var dev, pkt, frameLen)
+			return
+		}
+		if pkt.l4Kind == .Udp {
+			self.HandleUdpIpv4(pkt, frameLen)
+			return
+		}
+		if pkt.l4Kind == .Tcp {
+			self.HandleTcpIpv4(var dev, pkt, frameLen, nowMs)
+			return
+		}
+	}
+
+	fun HandleIcmpv4[D](var self, var dev: D, pkt: net_pkt.ParsedPacket, frameLen: I64) where D: NetDevice {
+		if !HasBytes(frameLen, pkt.l4Offset, pkt.l4Len) {
+			self.stats.rxMalformed += 1
+			return
+		}
+		let icmpSlice = self.rxFrame.AsSlice()[pkt.l4Offset..pkt.l4Offset + pkt.l4Len]
+		if !net_pkt.VerifyIcmpv4Checksum(icmpSlice) {
+			self.stats.rxBadChecksum += 1
+			return
+		}
+		if pkt.icmpv4.icmpType == net_pkt.ICMP_TYPE_ECHO_REQUEST {
+			let eth = MakeEthHeader(pkt.eth.srcMac, self.cfg.mac, net_pkt.ETHER_TYPE_IPV4)
+			let l2 = match net_pkt.WriteEthernetHeader(eth, self.txFrame.AsSlice()) {
+				.Ok(n) => n
+				.Err(_) => return
+			}
+			let payLen = pkt.payloadLen
+			var ipHdr = net_pkt.Ipv4Header.Zero()
+			ipHdr.totalLen = (net_pkt.IPV4_MIN_HEADER_LEN + net_pkt.ICMP_HEADER_LEN + payLen) as U16
+			ipHdr.identification = self.AllocIpId()
+			ipHdr.flags = net_pkt.IPV4_FLAG_DF
+			ipHdr.ttl = 64u8
+			ipHdr.protocol = net_pkt.IP_PROTO_ICMP
+			ipHdr.srcIp = self.cfg.ipv4
+			ipHdr.dstIp = pkt.ipv4.srcIp
+			let empty: Array[U8, 0] = Array.Zero()
+			let l3 = match net_pkt.WriteIpv4Header(ipHdr, empty.AsSlice(), self.txFrame.AsSlice()[l2..MAX_FRAME_LEN], true) {
+				.Ok(n) => n
+				.Err(_) => return
+			}
+			let replyHdr = net_pkt.Icmpv4Header.Echo(
+				net_pkt.ICMP_TYPE_ECHO_REPLY,
+				pkt.icmpv4.EchoId(),
+				pkt.icmpv4.EchoSeq(),
+			)
+			let paySlice = self.rxFrame.AsSlice()[pkt.payloadOffset..pkt.payloadOffset + payLen]
+			let l4 = match net_pkt.WriteIcmpv4Packet(replyHdr, paySlice, self.txFrame.AsSlice()[l2 + l3..MAX_FRAME_LEN], true) {
+				.Ok(n) => n
+				.Err(_) => return
+			}
+			if dev.SendFrame(self.txFrame.AsSlice()[0..l2 + l3 + l4]) {
+				self.stats.txFrames += 1
+				self.stats.icmpEchoReplies += 1
+			}
+		} else if pkt.icmpv4.icmpType == net_pkt.ICMP_TYPE_ECHO_REPLY {
+			self.hasIcmpReply = true
+			self.lastIcmpReply = IcmpEchoReply{
+				srcIp: pkt.ipv4.srcIp
+				id: pkt.icmpv4.EchoId()
+				seq: pkt.icmpv4.EchoSeq()
+				payloadLen: pkt.payloadLen
+			}
+			self.stats.icmpEchoReplies += 1
+		}
+	}
+}

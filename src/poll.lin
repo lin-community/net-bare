@@ -1,0 +1,337 @@
+//! Zero-GC multi-socket readiness polling (`POLL_READABLE`/`POLL_WRITABLE`/`POLL_ERR`/`POLL_HUP`)
+//! and monotonic deadline/timeout types for `NetStack` across TCP and UDP sockets.
+@file:NoGC
+
+/// Empty readiness bitmask.
+pub const POLL_NONE: U32 = 0u32
+
+/// Socket is ready to read (buffered RX data or peer EOF) without blocking.
+pub const POLL_READABLE: U32 = 1u32
+
+/// Socket is ready to accept outbound writes without blocking.
+pub const POLL_WRITABLE: U32 = 2u32
+
+/// Socket encountered an error condition (invalid slot or peer RST).
+pub const POLL_ERR: U32 = 4u32
+
+/// Socket reached hangup / closed state (peer FIN, peer RST, or closed).
+pub const POLL_HUP: U32 = 8u32
+
+/// Maximum simultaneous poll entries covering all TCP and UDP slots in a `NetStack`.
+pub const MAX_POLL_ENTRIES: I64 = 16
+
+/// Transport kind of a polled socket handle.
+pub enum SocketKind {
+	Tcp
+	Udp
+}
+
+def SocketKind: Eq, ToString {
+	pub fun Eq(self, other: SocketKind) -> Bool {
+		match self {
+			.Tcp => match other {
+				.Tcp => true
+				_ => false
+			}
+			.Udp => match other {
+				.Udp => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Tcp => "tcp"
+			.Udp => "udp"
+		}
+	}
+}
+
+/// Single interest/readiness entry passed to multi-socket `PollReady` / `lin_pal_net_poll`.
+pub struct PollEntry {
+	pub kind: SocketKind
+	pub id: I64
+	pub interest: U32
+	pub revents: U32
+}
+
+def PollEntry {
+	/// Creates a TCP poll descriptor targeting `connId` with requested `interest` bitmask.
+	pub fun Tcp(connId: I64, interest: U32) -> PollEntry {
+		PollEntry{
+			kind: .Tcp
+			id: connId
+			interest: interest
+			revents: POLL_NONE
+		}
+	}
+
+	/// Creates a UDP poll descriptor targeting `sockId` with requested `interest` bitmask.
+	pub fun Udp(sockId: I64, interest: U32) -> PollEntry {
+		PollEntry{
+			kind: .Udp
+			id: sockId
+			interest: interest
+			revents: POLL_NONE
+		}
+	}
+
+	@Inline
+	pub fun HasEvents(self) -> Bool {
+		self.revents != POLL_NONE
+	}
+
+	@Inline
+	pub fun IsReadable(self) -> Bool {
+		(self.revents & POLL_READABLE) != 0u32
+	}
+
+	@Inline
+	pub fun IsWritable(self) -> Bool {
+		(self.revents & POLL_WRITABLE) != 0u32
+	}
+
+	@Inline
+	pub fun IsErr(self) -> Bool {
+		(self.revents & POLL_ERR) != 0u32
+	}
+
+	@Inline
+	pub fun IsHup(self) -> Bool {
+		(self.revents & POLL_HUP) != 0u32
+	}
+}
+
+/// Monotonic millisecond deadline value object for zero-GC non-blocking socket operations.
+pub struct NetDeadline {
+	pub active: Bool
+	pub deadlineMs: U64
+}
+
+def NetDeadline {
+	/// Inactive deadline (no timeout).
+	pub fun None() -> NetDeadline {
+		NetDeadline{ active: false; deadlineMs: 0u64 }
+	}
+
+	/// Absolute deadline firing at `deadlineMs`.
+	pub fun At(deadlineMs: U64) -> NetDeadline {
+		NetDeadline{ active: true; deadlineMs: deadlineMs }
+	}
+
+	/// Relative deadline `timeoutMs` after `nowMs` (overflow-saturating to `U64.MAX`).
+	pub fun FromTimeout(nowMs: U64, timeoutMs: U64) -> NetDeadline {
+		let dl = if U64.MAX - nowMs < timeoutMs {
+			U64.MAX
+		} else {
+			nowMs + timeoutMs
+		}
+		NetDeadline{ active: true; deadlineMs: dl }
+	}
+
+	/// Returns `true` when this deadline is active and `nowMs >= deadlineMs`.
+	@Inline
+	pub fun IsExpired(self, nowMs: U64) -> Bool {
+		self.active && nowMs >= self.deadlineMs
+	}
+
+	/// Returns remaining milliseconds until expiration (`0` if inactive or already expired).
+	@Inline
+	pub fun RemainingMs(self, nowMs: U64) -> U64 {
+		if !self.active || nowMs >= self.deadlineMs {
+			return 0u64
+		}
+		self.deadlineMs - nowMs
+	}
+}
+
+/// Outcome of a non-blocking PAL-47 socket operation (`connect` / `read` / `write` / `recv`).
+pub enum NetIoStatus {
+	Ready
+	WouldBlock
+	TimedOut
+	Closed
+	Reset
+}
+
+def NetIoStatus: Eq, ToString {
+	pub fun Eq(self, other: NetIoStatus) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.Ready => 0u8
+			.WouldBlock => 1u8
+			.TimedOut => 2u8
+			.Closed => 3u8
+			.Reset => 4u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Ready => "ready"
+			.WouldBlock => "would_block"
+			.TimedOut => "timed_out"
+			.Closed => "closed"
+			.Reset => "reset"
+		}
+	}
+}
+
+/// Result of a non-blocking TCP read or write with deadline tracking.
+pub struct NetIoResult {
+	pub status: NetIoStatus
+	pub bytes: I64
+	pub remainingMs: U64
+}
+
+/// Result of a non-blocking UDP receive with deadline tracking.
+pub struct UdpRecvResult {
+	pub status: NetIoStatus
+	pub hasDatagram: Bool
+	pub info: UdpDatagramInfo
+	pub remainingMs: U64
+}
+
+/// Per-socket connect, read, and write deadline state container.
+pub struct SocketTimeouts {
+	pub connectDeadline: NetDeadline
+	pub readDeadline: NetDeadline
+	pub writeDeadline: NetDeadline
+}
+
+def SocketTimeouts {
+	pub fun None() -> SocketTimeouts {
+		SocketTimeouts{
+			connectDeadline: NetDeadline.None()
+			readDeadline: NetDeadline.None()
+			writeDeadline: NetDeadline.None()
+		}
+	}
+
+	pub fun SetConnectTimeout(var self, nowMs: U64, timeoutMs: U64) {
+		self.connectDeadline = NetDeadline.FromTimeout(nowMs, timeoutMs)
+	}
+
+	pub fun SetReadTimeout(var self, nowMs: U64, timeoutMs: U64) {
+		self.readDeadline = NetDeadline.FromTimeout(nowMs, timeoutMs)
+	}
+
+	pub fun SetWriteTimeout(var self, nowMs: U64, timeoutMs: U64) {
+		self.writeDeadline = NetDeadline.FromTimeout(nowMs, timeoutMs)
+	}
+
+	pub fun ClearConnect(var self) {
+		self.connectDeadline = NetDeadline.None()
+	}
+
+	pub fun ClearRead(var self) {
+		self.readDeadline = NetDeadline.None()
+	}
+
+	pub fun ClearWrite(var self) {
+		self.writeDeadline = NetDeadline.None()
+	}
+
+	/// Returns the earliest active deadline across connect, read, and write, or `.None`.
+	pub fun NextDeadlineMs(self) -> ?U64 {
+		var hasAny = false
+		var earliest: U64 = U64.MAX
+		if self.connectDeadline.active {
+			hasAny = true
+			earliest = self.connectDeadline.deadlineMs
+		}
+		if self.readDeadline.active && (!hasAny || self.readDeadline.deadlineMs < earliest) {
+			hasAny = true
+			earliest = self.readDeadline.deadlineMs
+		}
+		if self.writeDeadline.active && (!hasAny || self.writeDeadline.deadlineMs < earliest) {
+			hasAny = true
+			earliest = self.writeDeadline.deadlineMs
+		}
+		if hasAny { .Some(earliest) } else { .None }
+	}
+}
+
+def NetStack {
+	/// Computes raw readiness events (`POLL_READABLE | POLL_WRITABLE | POLL_ERR | POLL_HUP`)
+	/// for a single TCP or UDP socket slot.
+	pub fun SocketEvents(self, kind: SocketKind, id: I64) -> U32 {
+		match kind {
+			.Udp => {
+				if id < 0 || id >= MAX_UDP_SOCKETS || !self.udpSocks[id].inUse {
+					return POLL_ERR
+				}
+				var ev = POLL_WRITABLE
+				if self.udpSocks[id].count > 0 {
+					ev = ev | POLL_READABLE
+				}
+				ev
+			}
+			.Tcp => {
+				if id < 0 || id >= MAX_TCP_CONNS || !self.tcpConns[id].inUse {
+					return POLL_ERR
+				}
+				let c = self.tcpConns[id]
+				var ev = POLL_NONE
+				if c.rxLen > 0 {
+					ev = ev | POLL_READABLE
+				}
+				if c.resetByPeer {
+					return ev | POLL_ERR | POLL_HUP
+				}
+				match c.state {
+					.Closed => ev | POLL_HUP
+					.Listen => ev
+					.SynSent => ev
+					.SynRcvd => ev
+					.Established => {
+						if !c.finQueued && c.txLen < TCP_BUF_CAP {
+							ev = ev | POLL_WRITABLE
+						}
+						ev
+					}
+					.CloseWait => {
+						ev = ev | POLL_READABLE | POLL_HUP
+						if !c.finQueued && c.txLen < TCP_BUF_CAP {
+							ev = ev | POLL_WRITABLE
+						}
+						ev
+					}
+					.FinWait1 => ev
+					.FinWait2 => ev
+					.Closing => ev | POLL_HUP
+					.LastAck => ev | POLL_HUP
+					.TimeWait => ev | POLL_HUP
+				}
+			}
+		}
+	}
+
+	/// Evaluates socket readiness across `entries` in-place, returning how many entries have non-zero `revents`.
+	/// `POLL_READABLE` and `POLL_WRITABLE` are masked by `interest`; `POLL_ERR` and `POLL_HUP` are always reported.
+	pub fun PollReady(self, entries: Slice[PollEntry]) -> I64 {
+		var ready: I64 = 0
+		var i: I64 = 0
+		for i < entries.Len() {
+			let raw = self.SocketEvents(entries[i].kind, entries[i].id)
+			let mask = entries[i].interest | POLL_ERR | POLL_HUP
+			let rev = raw & mask
+			entries[i].revents = rev
+			if rev != POLL_NONE {
+				ready += 1
+			}
+			i += 1
+		}
+		ready
+	}
+
+	/// Pumps `dev` and TCP timers at `nowMs`, then evaluates readiness across `entries`.
+	pub fun PollSockets[D](var self, var dev: D, entries: Slice[PollEntry], nowMs: U64) -> I64 where D: NetDevice {
+		_ = self.Poll(var dev, nowMs)
+		self.PollReady(entries)
+	}
+}

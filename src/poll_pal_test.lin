@@ -1,0 +1,545 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct PalTestPair {
+	sA: NetStack
+	dA: LoopbackNetDevice
+	sB: NetStack
+	dB: LoopbackNetDevice
+	ipA: Array[U8, 4]
+	ipB: Array[U8, 4]
+}
+
+struct TcpConnPair {
+	cli: I64
+	srv: I64
+}
+
+fun MakePalPair(nowMs: U64) -> PalTestPair {
+	let macA = MakeMac(0x02u8, 0x47u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8)
+	let macB = MakeMac(0x02u8, 0x47u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8)
+	let ipA = MakeIpv4(10u8, 47u8, 0u8, 1u8)
+	let ipB = MakeIpv4(10u8, 47u8, 0u8, 2u8)
+	let mask = MakeIpv4(255u8, 255u8, 255u8, 0u8)
+	let gw = MakeIpv4(10u8, 47u8, 0u8, 254u8)
+
+	var sA = NetStack.New(NetConfig.New(macA, ipA, mask, gw))
+	var sB = NetStack.New(NetConfig.New(macB, ipB, mask, gw))
+	let dA = LoopbackNetDevice.New(macA, DEFAULT_MTU)
+	let dB = LoopbackNetDevice.New(macB, DEFAULT_MTU)
+	sA.InsertArp(ipB, macB, nowMs)
+	sB.InsertArp(ipA, macA, nowMs)
+	PalTestPair{
+		sA: sA
+		dA: dA
+		sB: sB
+		dB: dB
+		ipA: ipA
+		ipB: ipB
+	}
+}
+
+fun EstablishTcpPair(var p: PalTestPair, port: U16, nowMs: U64) -> TcpConnPair {
+	let srv = match lin_pal_net_tcp_listen(var p.sB, port) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let cli = match lin_pal_net_tcp_connect(var p.sA, var p.dA, p.ipB, port, nowMs) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var p.sA, var p.dA, var p.sB, var p.dB, nowMs, 4)
+	TcpConnPair{ cli: cli; srv: srv }
+}
+
+@Test
+fun TestPalMultiSocketReadinessPollTcpAndUdp(t: ^testing.Test) {
+	let nowMs: U64 = 1000u64
+	var p = MakePalPair(nowMs)
+
+	let udpA = match lin_pal_net_udp_bind(var p.sA, 6001u16) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let udpB = match lin_pal_net_udp_bind(var p.sB, 6002u16) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(p.sA.UdpIsOpen(udpA))
+	t.Equal(p.sA.UdpLocalPort(udpA), 6001u16)
+
+	let srv = match lin_pal_net_tcp_listen(var p.sB, 9001u16) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let cli = match lin_pal_net_tcp_connect(var p.sA, var p.dA, p.ipB, 9001u16, nowMs) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+
+	// While SYN is still in flight, cli is neither readable nor writable; udpA is writable; invalid slot is POLL_ERR.
+	let entriesA: Array[PollEntry, 3] = [
+		PollEntry.Tcp(cli, POLL_READABLE | POLL_WRITABLE),
+		PollEntry.Udp(udpA, POLL_READABLE | POLL_WRITABLE),
+		PollEntry.Tcp(99, POLL_READABLE),
+	]
+	let nReady0 = lin_pal_net_poll_ready(var p.sA, entriesA.AsSlice())
+	t.Equal(nReady0, 2)
+	t.Equal(entriesA[0].revents, POLL_NONE)
+	t.Assert(entriesA[1].IsWritable() && !entriesA[1].IsReadable())
+	t.Assert(entriesA[2].IsErr())
+
+	// Complete TCP handshake and send a UDP datagram from A -> B.
+	PumpBoth(var p.sA, var p.dA, var p.sB, var p.dB, nowMs, 4)
+	_ = match lin_pal_net_udp_send(var p.sA, var p.dA, udpA, p.ipB, 6002u16, b"ping-udp", nowMs) {
+		.Ok(n) => n
+		.Err(e) => panic e.ToString()
+	}
+	_ = TransferLoopback(var p.dA, var p.dB)
+
+	// Poll B across both TCP server socket (read-only interest) and UDP socket (read interest).
+	let entriesB: Array[PollEntry, 2] = [
+		PollEntry.Tcp(srv, POLL_READABLE),
+		PollEntry.Udp(udpB, POLL_READABLE),
+	]
+	let readyB1 = lin_pal_net_poll(var p.sB, var p.dB, entriesB.AsSlice(), nowMs)
+	t.Equal(readyB1, 1)
+	// srv is Established & writable, but interest was POLL_READABLE only -> revents must mask out POLL_WRITABLE.
+	t.Equal(entriesB[0].revents, POLL_NONE)
+	t.Assert(entriesB[1].IsReadable() && !entriesB[1].IsWritable())
+	t.Equal(p.sB.UdpRxPending(udpB), 1)
+
+	// Send TCP data from A -> B and verify both TCP & UDP become POLL_READABLE simultaneously.
+	let wRes = match lin_pal_net_tcp_write(var p.sA, var p.dA, cli, b"hello-tcp", NetDeadline.None(), nowMs) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(wRes.status, NetIoStatus.Ready)
+	t.Equal(wRes.bytes, 9)
+	_ = TransferLoopback(var p.dA, var p.dB)
+
+	let readyB2 = lin_pal_net_poll(var p.sB, var p.dB, entriesB.AsSlice(), nowMs)
+	t.Equal(readyB2, 2)
+	t.Assert(entriesB[0].IsReadable())
+	t.Assert(entriesB[1].IsReadable())
+
+	// Drain both sockets -> neither is readable anymore.
+	let rxBuf = MakeZeroBuf(32)
+	let rTcp = match lin_pal_net_tcp_read(var p.sB, srv, rxBuf.AsSlice(), NetDeadline.None(), nowMs) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rTcp.status, NetIoStatus.Ready)
+	t.Equal(rTcp.bytes, 9)
+	let rUdp = match lin_pal_net_udp_recv(var p.sB, udpB, rxBuf.AsSlice(), NetDeadline.None(), nowMs) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rUdp.status, NetIoStatus.Ready)
+	t.Assert(rUdp.hasDatagram)
+	t.Equal(rUdp.info.len, 8)
+	t.Equal(lin_pal_net_poll_ready(var p.sB, entriesB.AsSlice()), 0)
+
+	// Peer graceful FIN -> B enters CloseWait -> POLL_READABLE | POLL_HUP reported even if interest is 0.
+	match lin_pal_net_tcp_close(var p.sA, var p.dA, cli, nowMs) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var p.sA, var p.dA, var p.sB, var p.dB, nowMs, 3)
+	let rawEvB = lin_pal_net_socket_events(var p.sB, .Tcp, srv)
+	t.Assert((rawEvB & POLL_READABLE) != 0u32)
+	t.Assert((rawEvB & POLL_HUP) != 0u32)
+	let hupCheck: Array[PollEntry, 1] = [PollEntry.Tcp(srv, POLL_NONE)]
+	t.Equal(lin_pal_net_poll_ready(var p.sB, hupCheck.AsSlice()), 1)
+	t.Assert(hupCheck[0].IsHup())
+
+	// Close UDP socket -> POLL_ERR on closed slot.
+	match lin_pal_net_udp_close(var p.sB, udpB) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(lin_pal_net_socket_events(var p.sB, .Udp, udpB), POLL_ERR)
+}
+
+@Test
+fun TestPalNonBlockingDeadlinesAndTimeouts(t: ^testing.Test) {
+	// 1. Deadline arithmetic, overflow saturation, and SocketTimeouts aggregation.
+	let noneDl = NetDeadline.None()
+	t.Assert(!lin_pal_net_deadline_expired(noneDl, 999_999u64))
+	t.Equal(lin_pal_net_deadline_remaining(noneDl, 100u64), 0u64)
+
+	let dl = lin_pal_net_deadline_after(1000u64, 500u64)
+	t.Assert(!lin_pal_net_deadline_expired(dl, 1499u64))
+	t.Equal(lin_pal_net_deadline_remaining(dl, 1200u64), 300u64)
+	t.Assert(lin_pal_net_deadline_expired(dl, 1500u64))
+	t.Equal(lin_pal_net_deadline_remaining(dl, 1600u64), 0u64)
+
+	let satDl = lin_pal_net_deadline_after(U64.MAX - 10u64, 100u64)
+	t.Equal(satDl.deadlineMs, U64.MAX)
+
+	var timeouts = SocketTimeouts.None()
+	t.Assert(timeouts.NextDeadlineMs() == .None)
+	timeouts.SetConnectTimeout(100u64, 400u64)
+	timeouts.SetReadTimeout(100u64, 250u64)
+	timeouts.SetWriteTimeout(100u64, 600u64)
+	t.Assert(timeouts.NextDeadlineMs() == .Some(350u64))
+	timeouts.ClearRead()
+	t.Assert(timeouts.NextDeadlineMs() == .Some(500u64))
+	timeouts.ClearConnect()
+	t.Assert(timeouts.NextDeadlineMs() == .Some(700u64))
+	timeouts.ClearWrite()
+	t.Assert(timeouts.NextDeadlineMs() == .None)
+
+	// 2. Non-blocking TCP connect: WouldBlock -> TimedOut when SYN is dropped, Ready when handshake completes.
+	var nowMs: U64 = 2000u64
+	var p = MakePalPair(nowMs)
+
+	let srv = match lin_pal_net_tcp_listen(var p.sB, 9100u16) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	p.dA.DropNextN(1)
+	let cli = match lin_pal_net_tcp_connect(var p.sA, var p.dA, p.ipB, 9100u16, nowMs) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let connDl = lin_pal_net_deadline_after(nowMs, 150u64)
+	PumpBoth(var p.sA, var p.dA, var p.sB, var p.dB, nowMs, 2)
+	let st1 = match lin_pal_net_tcp_connect_poll(var p.sA, cli, connDl, nowMs + 50u64) {
+		.Ok(st) => st
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(st1, NetIoStatus.WouldBlock)
+	let st2 = match lin_pal_net_tcp_connect_poll(var p.sA, cli, connDl, nowMs + 150u64) {
+		.Ok(st) => st
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(st2, NetIoStatus.TimedOut)
+
+	// Let SYN retransmit succeed at nowMs + 250ms and verify Ready with extended deadline.
+	nowMs += 250u64
+	PumpBoth(var p.sA, var p.dA, var p.sB, var p.dB, nowMs, 4)
+	let st3 = match lin_pal_net_tcp_connect_poll(var p.sA, cli, NetDeadline.At(nowMs + 500u64), nowMs) {
+		.Ok(st) => st
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(st3, NetIoStatus.Ready)
+
+	// 3. Non-blocking TCP read & UDP recv WouldBlock -> TimedOut.
+	let rxBuf = MakeZeroBuf(64)
+	let readDl = lin_pal_net_deadline_after(nowMs, 100u64)
+	let r1 = match lin_pal_net_tcp_read(var p.sB, srv, rxBuf.AsSlice(), readDl, nowMs + 40u64) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(r1.status, NetIoStatus.WouldBlock)
+	t.Equal(r1.remainingMs, 60u64)
+	let r2 = match lin_pal_net_tcp_read(var p.sB, srv, rxBuf.AsSlice(), readDl, nowMs + 100u64) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(r2.status, NetIoStatus.TimedOut)
+
+	let udpSock = match lin_pal_net_udp_bind(var p.sB, 6100u16) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let u1 = match lin_pal_net_udp_recv(var p.sB, udpSock, rxBuf.AsSlice(), readDl, nowMs + 25u64) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(u1.status, NetIoStatus.WouldBlock)
+	t.Assert(!u1.hasDatagram)
+	let u2 = match lin_pal_net_udp_recv(var p.sB, udpSock, rxBuf.AsSlice(), readDl, nowMs + 120u64) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(u2.status, NetIoStatus.TimedOut)
+
+	// 4. Non-blocking connect to unbound port reports Reset.
+	let badCli = match lin_pal_net_tcp_connect(var p.sA, var p.dA, p.ipB, 19999u16, nowMs) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var p.sA, var p.dA, var p.sB, var p.dB, nowMs, 3)
+	let badSt = match lin_pal_net_tcp_connect_poll(var p.sA, badCli, NetDeadline.None(), nowMs) {
+		.Ok(st) => st
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(badSt, NetIoStatus.Reset)
+}
+
+@Test
+fun TestTcpBackpressureZeroWindowAndRetransmitRecovery(t: ^testing.Test) {
+	var nowMs: U64 = 5000u64
+	var p = MakePalPair(nowMs)
+	let conns = EstablishTcpPair(var p, 9200u16, nowMs)
+	let cli = conns.cli
+	let srv = conns.srv
+
+	// Phase 1: Fill receiver's 4096-byte RX ring completely without calling TcpRecv on B!
+	let totalBytes: I64 = 10240
+	let payload = MakeTestPayload(totalBytes, 0xCAFE_1234u32)
+	var sent: I64 = 0
+
+	let wFirst = match lin_pal_net_tcp_write(var p.sA, var p.dA, cli, payload.AsSlice()[0..TCP_BUF_CAP], NetDeadline.None(), nowMs) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(wFirst.status, NetIoStatus.Ready)
+	t.Equal(wFirst.bytes, TCP_BUF_CAP)
+	sent += wFirst.bytes
+	PumpBoth(var p.sA, var p.dA, var p.sB, var p.dB, nowMs, 6)
+	t.Equal(p.sB.TcpRxPending(srv), TCP_BUF_CAP)
+	t.Equal(p.sA.TcpSendWindow(cli), 0u16)
+
+	// Phase 2: Fill sender's 4096-byte TX ring while peer window is 0 -> triggers full TX backpressure!
+	let wSecond = match lin_pal_net_tcp_write(
+		var p.sA,
+		var p.dA,
+		cli,
+		payload.AsSlice()[sent..sent + TCP_BUF_CAP],
+		NetDeadline.None(),
+		nowMs,
+	) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(wSecond.status, NetIoStatus.Ready)
+	t.Equal(wSecond.bytes, TCP_BUF_CAP)
+	sent += wSecond.bytes
+	t.Equal(p.sA.TcpTxFree(cli), 0)
+	t.Equal(p.sA.TcpTxPending(cli), TCP_BUF_CAP)
+
+	// Poll confirms POLL_WRITABLE is cleared under backpressure, and non-blocking write returns WouldBlock / TimedOut.
+	let evFull = lin_pal_net_socket_events(var p.sA, .Tcp, cli)
+	t.Assert((evFull & POLL_WRITABLE) == 0u32)
+	let writeDl = lin_pal_net_deadline_after(nowMs, 100u64)
+	let wBlk = match lin_pal_net_tcp_write(var p.sA, var p.dA, cli, payload.AsSlice()[sent..totalBytes], writeDl, nowMs + 20u64) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(wBlk.status, NetIoStatus.WouldBlock)
+	let wTo = match lin_pal_net_tcp_write(var p.sA, var p.dA, cli, payload.AsSlice()[sent..totalBytes], writeDl, nowMs + 100u64) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(wTo.status, NetIoStatus.TimedOut)
+
+	// Phase 3: Drain B's RX ring and advance clock so zero-window probe reopens the window and transfers all 10 KiB!
+	let received = List[U8].WithCapacity(totalBytes)
+	let rxChunk = MakeZeroBuf(1024)
+	var steps: I64 = 0
+	for received.Len() < totalBytes && steps < 80 {
+		for true {
+			let r = match lin_pal_net_tcp_read(var p.sB, srv, rxChunk.AsSlice(), NetDeadline.None(), nowMs) {
+				.Ok(res) => res
+				.Err(e) => panic e.ToString()
+			}
+			if r.status == .Ready && r.bytes > 0 {
+				received.AppendSlice(rxChunk.AsSlice()[0..r.bytes])
+			} else {
+				break
+			}
+		}
+		if sent < totalBytes {
+			let w = match lin_pal_net_tcp_write(
+				var p.sA,
+				var p.dA,
+				cli,
+				payload.AsSlice()[sent..totalBytes],
+				NetDeadline.None(),
+				nowMs,
+			) {
+				.Ok(res) => res
+				.Err(e) => panic e.ToString()
+			}
+			if w.status == .Ready && w.bytes > 0 {
+				sent += w.bytes
+			}
+		}
+		nowMs += 250u64
+		PumpBoth(var p.sA, var p.dA, var p.sB, var p.dB, nowMs, 4)
+		steps += 1
+	}
+	t.Equal(sent, totalBytes)
+	t.Equal(received.Len(), totalBytes)
+	t.Assert(SliceEq(received.AsSlice(), payload.AsSlice()))
+	t.Assert(p.sA.TcpRetransmitCount(cli) >= 1)
+}
+
+@Test
+fun TestTcpFaultInjectionLossOutOfOrderAndMidStreamRst(t: ^testing.Test) {
+	var nowMs: U64 = 9000u64
+	var p = MakePalPair(nowMs)
+	let conns = EstablishTcpPair(var p, 9300u16, nowMs)
+	let cli = conns.cli
+	let srv = conns.srv
+
+	// 1. Periodic packet drop (every 4th frame) + out-of-order swaps across 6000 bytes.
+	let totalLen: I64 = 6000
+	let payload = MakeTestPayload(totalLen, 0x55AA_9911u32)
+	p.dA.DropEveryNth(4)
+	p.dA.ReorderNextTwo()
+
+	let received = List[U8].WithCapacity(totalLen)
+	let rxBuf = MakeZeroBuf(1024)
+	var sent: I64 = 0
+	var ticks: I64 = 0
+	for received.Len() < totalLen && ticks < 120 {
+		if sent < totalLen {
+			let rem = totalLen - sent
+			let batch = if rem > 2048 { 2048 } else { rem }
+			if ticks == 5 || ticks == 12 {
+				p.dA.ReorderNextTwo()
+			}
+			let w = match lin_pal_net_tcp_write(
+				var p.sA,
+				var p.dA,
+				cli,
+				payload.AsSlice()[sent..sent + batch],
+				NetDeadline.None(),
+				nowMs,
+			) {
+				.Ok(res) => res
+				.Err(e) => panic e.ToString()
+			}
+			if w.status == .Ready && w.bytes > 0 {
+				sent += w.bytes
+			}
+		}
+		PumpBoth(var p.sA, var p.dA, var p.sB, var p.dB, nowMs, 3)
+		for true {
+			let r = match lin_pal_net_tcp_read(var p.sB, srv, rxBuf.AsSlice(), NetDeadline.None(), nowMs) {
+				.Ok(res) => res
+				.Err(e) => panic e.ToString()
+			}
+			if r.status == .Ready && r.bytes > 0 {
+				received.AppendSlice(rxBuf.AsSlice()[0..r.bytes])
+			} else {
+				break
+			}
+		}
+		nowMs += 250u64
+		ticks += 1
+	}
+	p.dA.ClearFaults()
+	t.Equal(sent, totalLen)
+	t.Equal(received.Len(), totalLen)
+	t.Assert(SliceEq(received.AsSlice(), payload.AsSlice()))
+	t.Assert(p.dA.DroppedTxCount() >= 2)
+	t.Assert(p.dA.ReorderedTxCount() >= 1)
+	t.Assert(p.sA.TcpRetransmitCount(cli) >= 2)
+
+	// 2. Mid-stream RST while unread data sits in B's RX buffer:
+	//    B must observe POLL_READABLE | POLL_ERR | POLL_HUP, drain buffered bytes, then observe Reset.
+	let tailMsg = b"final-before-rst"
+	let wTail = match lin_pal_net_tcp_write(var p.sA, var p.dA, cli, tailMsg, NetDeadline.None(), nowMs) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(wTail.bytes, tailMsg.Len())
+	PumpBoth(var p.sA, var p.dA, var p.sB, var p.dB, nowMs, 2)
+	match lin_pal_net_tcp_abort(var p.sA, var p.dA, cli, nowMs) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+	PumpBoth(var p.sA, var p.dA, var p.sB, var p.dB, nowMs, 2)
+
+	let evArr: Array[PollEntry, 1] = [PollEntry.Tcp(srv, POLL_READABLE | POLL_WRITABLE)]
+	t.Equal(lin_pal_net_poll_ready(var p.sB, evArr.AsSlice()), 1)
+	t.Assert(evArr[0].IsReadable())
+	t.Assert(evArr[0].IsErr())
+	t.Assert(evArr[0].IsHup())
+	t.Assert(!evArr[0].IsWritable())
+
+	let rDrain = match lin_pal_net_tcp_read(var p.sB, srv, rxBuf.AsSlice(), NetDeadline.None(), nowMs) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rDrain.status, NetIoStatus.Ready)
+	t.Equal(rDrain.bytes, tailMsg.Len())
+	t.Assert(SliceEq(rxBuf.AsSlice()[0..rDrain.bytes], tailMsg))
+
+	let rAfter = match lin_pal_net_tcp_read(var p.sB, srv, rxBuf.AsSlice(), NetDeadline.None(), nowMs) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rAfter.status, NetIoStatus.Reset)
+	let wAfter = match lin_pal_net_tcp_write(var p.sB, var p.dB, srv, b"nope", NetDeadline.None(), nowMs) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(wAfter.status, NetIoStatus.Reset)
+}
+
+@Test
+fun TestTcpShortBurstThroughputLoopback(t: ^testing.Test) {
+	let nowMs: U64 = 20_000u64
+	var p = MakePalPair(nowMs)
+	let conns = EstablishTcpPair(var p, 9400u16, nowMs)
+	let cli = conns.cli
+	let srv = conns.srv
+
+	// Short burst of 64 KiB (65536 bytes) driven entirely via PAL-47 readiness poll + non-blocking I/O.
+	let burstBytes: I64 = 65536
+	let txData = MakeTestPayload(burstBytes, 0x0123_4567u32)
+	let rxData = List[U8].WithCapacity(burstBytes)
+	let chunk = MakeZeroBuf(1460)
+	let pollA: Array[PollEntry, 1] = [PollEntry.Tcp(cli, POLL_WRITABLE)]
+	let pollB: Array[PollEntry, 1] = [PollEntry.Tcp(srv, POLL_READABLE)]
+
+	var sent: I64 = 0
+	var rounds: I64 = 0
+	for rxData.Len() < burstBytes && rounds < 400 {
+		if sent < burstBytes {
+			_ = lin_pal_net_poll(var p.sA, var p.dA, pollA.AsSlice(), nowMs)
+			if pollA[0].IsWritable() {
+				let rem = burstBytes - sent
+				let step = if rem > 2048 { 2048 } else { rem }
+				let w = match lin_pal_net_tcp_write(
+					var p.sA,
+					var p.dA,
+					cli,
+					txData.AsSlice()[sent..sent + step],
+					NetDeadline.None(),
+					nowMs,
+				) {
+					.Ok(r) => r
+					.Err(e) => panic e.ToString()
+				}
+				if w.status == .Ready && w.bytes > 0 {
+					sent += w.bytes
+				}
+			}
+		}
+		_ = TransferLoopback(var p.dA, var p.dB)
+		_ = lin_pal_net_poll(var p.sB, var p.dB, pollB.AsSlice(), nowMs)
+		if pollB[0].IsReadable() {
+			for true {
+				let r = match lin_pal_net_tcp_read(var p.sB, srv, chunk.AsSlice(), NetDeadline.None(), nowMs) {
+					.Ok(res) => res
+					.Err(e) => panic e.ToString()
+				}
+				if r.status == .Ready && r.bytes > 0 {
+					rxData.AppendSlice(chunk.AsSlice()[0..r.bytes])
+				} else {
+					break
+				}
+			}
+		}
+		_ = TransferLoopback(var p.dA, var p.dB)
+		_ = p.sA.Poll(var p.dA, nowMs)
+		rounds += 1
+	}
+
+	t.Equal(sent, burstBytes)
+	t.Equal(rxData.Len(), burstBytes)
+	t.Assert(SliceEq(rxData.AsSlice(), txData.AsSlice()))
+	t.Equal(p.sA.Stats().rxMalformed, 0)
+	t.Equal(p.sA.Stats().rxBadChecksum, 0)
+	t.Equal(p.sB.Stats().rxMalformed, 0)
+	t.Equal(p.sB.Stats().rxBadChecksum, 0)
+	t.Assert(rounds < 200)
+}

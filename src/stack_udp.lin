@@ -1,0 +1,209 @@
+//! Zero-GC fixed-capacity UDP socket table and IPv4 UDP datagram handlers for `NetStack`.
+@file:NoGC
+
+import net_pkt
+
+def NetStack {
+	/// Binds a fixed-capacity UDP socket to `port` (`0` picks an ephemeral port), returning `sockId`.
+	pub fun UdpBind(var self, port: U16) -> I64 ! NetError {
+		let bindPort = if port == 0u16 {
+			self.AllocEphemeralPort()
+		} else {
+			port
+		}
+		var freeIdx: I64 = -1
+		var i: I64 = 0
+		for i < MAX_UDP_SOCKETS {
+			if self.udpSocks[i].inUse {
+				if self.udpSocks[i].localPort == bindPort {
+					return .Err(NewNetError(.AddrInUse, "net-bare: UDP port already bound"))
+				}
+			} else if freeIdx < 0 {
+				freeIdx = i
+			}
+			i += 1
+		}
+		if freeIdx < 0 {
+			return .Err(NewNetError(.NoResources, "net-bare: no free UDP socket slots"))
+		}
+		self.udpSocks[freeIdx].inUse = true
+		self.udpSocks[freeIdx].localPort = bindPort
+		self.udpSocks[freeIdx].head = 0
+		self.udpSocks[freeIdx].count = 0
+		.Ok(freeIdx)
+	}
+
+	/// Closes a bound UDP socket.
+	pub fun UdpClose(var self, sockId: I64) -> Unit ! NetError {
+		if sockId < 0 || sockId >= MAX_UDP_SOCKETS || !self.udpSocks[sockId].inUse {
+			return .Err(NewNetError(.InvalidInput, "net-bare: invalid UDP socket id"))
+		}
+		self.udpSocks[sockId].inUse = false
+		self.udpSocks[sockId].localPort = 0u16
+		self.udpSocks[sockId].head = 0
+		self.udpSocks[sockId].count = 0
+		.Ok(.())
+	}
+
+	/// Returns `true` if `sockId` refers to an open bound UDP socket.
+	pub fun UdpIsOpen(self, sockId: I64) -> Bool {
+		sockId >= 0 && sockId < MAX_UDP_SOCKETS && self.udpSocks[sockId].inUse
+	}
+
+	/// Returns the local port bound to `sockId`, or `0` if invalid/closed.
+	pub fun UdpLocalPort(self, sockId: I64) -> U16 {
+		if !self.UdpIsOpen(sockId) {
+			return 0u16
+		}
+		self.udpSocks[sockId].localPort
+	}
+
+	/// Returns the number of queued inbound datagrams waiting on `sockId`.
+	pub fun UdpRxPending(self, sockId: I64) -> I64 {
+		if !self.UdpIsOpen(sockId) {
+			return 0
+		}
+		self.udpSocks[sockId].count
+	}
+
+	fun PrepareUdpIpv4Frame(
+		var self,
+		sockId: I64,
+		dstIp: Array[U8, 4],
+		dstPort: U16,
+		payload: Slice[U8],
+		mtu: I64,
+		nowMs: U64,
+	) -> I64 ! NetError {
+		if sockId < 0 || sockId >= MAX_UDP_SOCKETS || !self.udpSocks[sockId].inUse {
+			return .Err(NewNetError(.InvalidInput, "net-bare: invalid UDP socket id"))
+		}
+		let srcPort = self.udpSocks[sockId].localPort
+		let maxPay = mtu - net_pkt.IPV4_MIN_HEADER_LEN - net_pkt.UDP_HEADER_LEN
+		if payload.Len() > maxPay || payload.Len() > UDP_MAX_PAYLOAD {
+			return .Err(NewNetError(.InvalidInput, "net-bare: UDP payload exceeds MTU"))
+		}
+		let nextHop = self.NextHopIpv4(dstIp)
+		let dstMac = match self.ResolveArp(nextHop, nowMs) {
+			.Some(m) => m
+			.None => return .Err(NewNetError(.ArpUnresolved, "net-bare: ARP entry missing for UDP destination"))
+		}
+		let eth = MakeEthHeader(dstMac, self.cfg.mac, net_pkt.ETHER_TYPE_IPV4)
+		let l2 = match net_pkt.WriteEthernetHeader(eth, self.txFrame.AsSlice()) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		var ipHdr = net_pkt.Ipv4Header.Zero()
+		ipHdr.totalLen = (net_pkt.IPV4_MIN_HEADER_LEN + net_pkt.UDP_HEADER_LEN + payload.Len()) as U16
+		ipHdr.identification = self.AllocIpId()
+		ipHdr.flags = net_pkt.IPV4_FLAG_DF
+		ipHdr.ttl = 64u8
+		ipHdr.protocol = net_pkt.IP_PROTO_UDP
+		ipHdr.srcIp = self.cfg.ipv4
+		ipHdr.dstIp = dstIp
+		let emptyOpts: Array[U8, 0] = Array.Zero()
+		let l3 = match net_pkt.WriteIpv4Header(ipHdr, emptyOpts.AsSlice(), self.txFrame.AsSlice()[l2..MAX_FRAME_LEN], true) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		let l4 = match net_pkt.WriteUdpPacketIpv4(
+			self.cfg.ipv4,
+			dstIp,
+			srcPort,
+			dstPort,
+			payload,
+			self.txFrame.AsSlice()[l2 + l3..MAX_FRAME_LEN],
+			true,
+		) {
+			.Ok(n) => n
+			.Err(e) => return .Err(MapPktError(e))
+		}
+		.Ok(l2 + l3 + l4)
+	}
+
+	fun TransmitPreparedUdp[D](var self, var dev: D, totalLen: I64) -> Unit ! NetError where D: NetDevice {
+		if !dev.SendFrame(self.txFrame.AsSlice()[0..totalLen]) {
+			return .Err(NewNetError(.SendFailed, "net-bare: SendFrame failed for UDP datagram"))
+		}
+		self.stats.txFrames += 1
+		self.stats.udpTx += 1
+		.Ok(.())
+	}
+
+	/// Sends a UDP/IPv4 datagram from `sockId` to `(dstIp, dstPort)`.
+	pub fun UdpSendTo[D](
+		var self,
+		var dev: D,
+		sockId: I64,
+		dstIp: Array[U8, 4],
+		dstPort: U16,
+		payload: Slice[U8],
+		nowMs: U64,
+	) -> I64 ! NetError where D: NetDevice {
+		let total = try self.PrepareUdpIpv4Frame(sockId, dstIp, dstPort, payload, dev.Mtu(), nowMs)
+		try self.TransmitPreparedUdp(var dev, total)
+		.Ok(payload.Len())
+	}
+
+	/// Receives the next queued UDP datagram for `sockId` into `dst`, or `.None` if empty.
+	pub fun UdpRecvFrom(var self, sockId: I64, dst: Slice[U8]) -> ?UdpDatagramInfo ! NetError {
+		if sockId < 0 || sockId >= MAX_UDP_SOCKETS || !self.udpSocks[sockId].inUse {
+			return .Err(NewNetError(.InvalidInput, "net-bare: invalid UDP socket id"))
+		}
+		if self.udpSocks[sockId].count == 0 {
+			return .Ok(.None)
+		}
+		let h = self.udpSocks[sockId].head
+		let dg = self.udpSocks[sockId].queue[h]
+		let n = if dst.Len() < dg.len {
+			dst.Len()
+		} else {
+			dg.len
+		}
+		var i: I64 = 0
+		for i < n {
+			dst[i] = dg.data[i]
+			i += 1
+		}
+		self.udpSocks[sockId].head = (h + 1) % UDP_RX_QUEUE_CAP
+		self.udpSocks[sockId].count -= 1
+		.Ok(.Some(UdpDatagramInfo{
+			srcIp: dg.srcIp
+			srcPort: dg.srcPort
+			dstPort: self.udpSocks[sockId].localPort
+			len: n
+		}))
+	}
+
+	fun HandleUdpIpv4(var self, pkt: net_pkt.ParsedPacket, frameLen: I64) {
+		if !HasBytes(frameLen, pkt.l4Offset, pkt.l4Len) {
+			self.stats.rxMalformed += 1
+			return
+		}
+		let udpSlice = self.rxFrame.AsSlice()[pkt.l4Offset..pkt.l4Offset + pkt.l4Len]
+		if !net_pkt.VerifyIpv4UdpChecksum(pkt.ipv4.srcIp, pkt.ipv4.dstIp, udpSlice) {
+			self.stats.rxBadChecksum += 1
+			return
+		}
+		var i: I64 = 0
+		for i < MAX_UDP_SOCKETS {
+			if self.udpSocks[i].inUse && self.udpSocks[i].localPort == pkt.udp.dstPort {
+				if self.udpSocks[i].count < UDP_RX_QUEUE_CAP && pkt.payloadLen <= UDP_MAX_PAYLOAD {
+					let tail = (self.udpSocks[i].head + self.udpSocks[i].count) % UDP_RX_QUEUE_CAP
+					self.udpSocks[i].queue[tail].srcIp = pkt.ipv4.srcIp
+					self.udpSocks[i].queue[tail].srcPort = pkt.udp.srcPort
+					self.udpSocks[i].queue[tail].len = pkt.payloadLen
+					var k: I64 = 0
+					for k < pkt.payloadLen {
+						self.udpSocks[i].queue[tail].data[k] = self.rxFrame[pkt.payloadOffset + k]
+						k += 1
+					}
+					self.udpSocks[i].count += 1
+					self.stats.udpRx += 1
+				}
+				return
+			}
+			i += 1
+		}
+	}
+}
