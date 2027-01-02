@@ -33,7 +33,7 @@
 
 ```toml
 [dependencies]
-net_bare = { pkg = "lin-community/net-bare", version = "^0.2.0" }
+net_bare = { pkg = "lin-community/net-bare", version = ">=0.2.1" }
 ```
 
 ```lin

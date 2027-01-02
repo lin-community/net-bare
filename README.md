@@ -33,7 +33,7 @@ Zero-GC, 100% safe pure-Lin bare-metal zero-heap TCP/IP network stack built dire
 
 ```toml
 [dependencies]
-net_bare = { pkg = "lin-community/net-bare", version = "^0.2.0" }
+net_bare = { pkg = "lin-community/net-bare", version = ">=0.2.1" }
 ```
 
 ```lin
