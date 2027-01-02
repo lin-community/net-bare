@@ -1,6 +1,6 @@
 [package]
 name = "net-bare"
-version = "0.2.1"
+version = "0.2.2"
 lin = ">=0.22.0"
 entry = "src"
 description = "Zero-GC pure-Lin bare-metal TCP/IP stack over net-pkt with NetDevice DIP trait, ARP cache, IPv4/IPv6/ICMP/ICMPv6, UDP sockets, RFC 9293 TCP state machine, and DHCPv4 codec."
@@ -8,5 +8,5 @@ description_zh = "基于 net-pkt 的零 GC 纯 Lin 裸机零堆 TCP/IP 网络协
 license = "Apache-2.0"
 
 [dependencies]
-net_pkt = { pkg = "lin-community/net-pkt", version = "^0.1.1" }
+net_pkt = { pkg = "lin-community/net-pkt", version = ">=0.1.1" }
 bytes = { pkg = "lin-community/bytes", version = "^0.3.8" }
